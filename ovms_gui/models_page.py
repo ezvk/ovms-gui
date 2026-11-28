@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import time
 from urllib.parse import quote, urlencode
 
 from PySide6.QtCore import Qt, QTimer, QUrl
@@ -90,6 +91,11 @@ class ModelsPage(QWidget):
         self.progress = QProgressBar()
         self.progress.setRange(0, 0)
         self.progress.hide()
+        self.progress_label = QLabel()
+        self.progress_label.hide()
+        self._pull_total = 0
+        self._pull_sample = (0.0, 0)
+        self._size_reply: QNetworkReply | None = None
         self.log = QPlainTextEdit()
         self.log.setReadOnly(True)
         self.log.setMaximumBlockCount(2000)
@@ -110,7 +116,10 @@ class ModelsPage(QWidget):
         rv.addLayout(srow)
         rv.addWidget(self.results, 2)
         rv.addLayout(prow)
-        rv.addWidget(self.progress)
+        brow = QHBoxLayout()
+        brow.addWidget(self.progress, 1)
+        brow.addWidget(self.progress_label)
+        rv.addLayout(brow)
         rv.addWidget(self.log, 1)
 
         split = QSplitter(Qt.Vertical)
@@ -124,6 +133,7 @@ class ModelsPage(QWidget):
         backend.models_changed.connect(self.refresh)
         backend.pull_log.connect(self.log.appendPlainText)
         backend.pull_finished.connect(self._on_pull_finished)
+        backend.pull_progress.connect(self._on_pull_progress)
         self.refresh()
         self._searched_once = False
 
@@ -290,12 +300,56 @@ class ModelsPage(QWidget):
                                 "Exécutable ovms introuvable : configurez-le dans Réglages.")
             return
         self.log.clear()
+        self.progress.setRange(0, 0)
         self.progress.show()
+        self.progress_label.setText("Connexion…")
+        self.progress_label.show()
         self.pull_btn.setText("Annuler")
         gguf = self.gguf_file.currentText().strip()
+        gguf = gguf if gguf.endswith(".gguf") else ""
+        self._pull_total, self._pull_sample = 0, (time.monotonic(), 0)
+        reply = self._hf_get(f"{self._hf()}/api/models/{quote(source)}?blobs=true")
+        self._size_reply = reply
+        reply.finished.connect(lambda: self._on_size(reply, gguf))
         self.backend.pull(source, device=self.pull_device.currentData(),
-                          gguf_filename=gguf if gguf.endswith(".gguf") else "")
+                          gguf_filename=gguf)
 
-    def _on_pull_finished(self, _ok: bool, _name: str) -> None:
+    def _on_size(self, reply: QNetworkReply, gguf: str) -> None:
+        """Taille totale du dépôt Hugging Face, pour afficher un vrai pourcentage."""
+        if reply is self._size_reply:
+            self._size_reply = None
+        reply.deleteLater()
+        if reply.error() != QNetworkReply.NoError:
+            return
+        try:
+            self._pull_total = repo_total_size(json.loads(bytes(reply.readAll()).decode("utf-8")), gguf)
+        except (ValueError, AttributeError, TypeError):
+            pass
+
+    def _on_pull_progress(self, done: int) -> None:
+        now = time.monotonic()
+        t0, d0 = self._pull_sample
+        speed = max(0.0, (done - d0) / (now - t0)) if now > t0 else 0.0
+        self._pull_sample = (now, done)
+        text = human_size(done)
+        if self._pull_total:
+            self.progress.setRange(0, 1000)
+            self.progress.setValue(min(1000, done * 1000 // self._pull_total))
+            text += f" / {human_size(self._pull_total)}"
+        self.progress_label.setText(f"{text} · {human_size(speed)}/s")
+
+    def _on_pull_finished(self, ok: bool, _name: str) -> None:
         self.progress.hide()
+        self.progress_label.setText("Terminé." if ok else "Échec — voir le journal ci-dessous.")
         self.pull_btn.setText("Télécharger")
+
+
+def repo_total_size(info: dict, gguf: str = "") -> int:
+    """Somme des tailles de fichiers d'un dépôt HF (réponse de /api/models/<id>?blobs=true)."""
+    total = 0
+    for f in info.get("siblings", []):
+        name = f.get("rfilename", "")
+        if gguf and name.endswith(".gguf") and name != gguf:
+            continue                      # en GGUF, une seule quantification est téléchargée
+        total += int(f.get("size") or 0)
+    return total

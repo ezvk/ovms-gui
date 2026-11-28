@@ -8,6 +8,7 @@ import re
 import shlex
 import shutil
 import subprocess
+import time
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -91,6 +92,7 @@ class Backend(QObject):
     models_changed = Signal()
     pull_log = Signal(str)
     pull_finished = Signal(bool, str)      # succès, nom du modèle
+    pull_progress = Signal(int)            # octets déjà présents sur le disque
     install_log = Signal(str)
     install_finished = Signal(bool)
 
@@ -113,6 +115,25 @@ class Backend(QObject):
 
         self.pull_proc: QProcess | None = None
         self.pull_name = ""
+        self._pull_timer = QTimer(self)
+        self._pull_timer.setInterval(1000)
+        self._pull_timer.timeout.connect(
+            lambda: self.pull_progress.emit(dir_size(self.settings.repo / self.pull_name)))
+
+        # Journal sur disque (serveur, téléchargements, installation) pour le diagnostic
+        self._logfile = None
+        try:
+            logs = DATA_DIR / "logs"
+            logs.mkdir(parents=True, exist_ok=True)
+            path = logs / "ovms-gui.log"
+            if path.exists() and path.stat().st_size > 2_000_000:
+                path.replace(logs / "ovms-gui.log.1")
+            self._logfile = open(path, "a", buffering=1, encoding="utf-8")
+        except OSError:
+            pass
+        for sig, tag in ((self.log_line, "serveur"), (self.pull_log, "pull"),
+                         (self.install_log, "install")):
+            sig.connect(lambda line, tag=tag: self._write_log(tag, line))
         self.install_proc: QProcess | None = None
 
         self.nam = QNetworkAccessManager(self)
@@ -124,6 +145,13 @@ class Backend(QObject):
         QTimer.singleShot(0, self.poll)
 
     # ------------------------------------------------------------------ outils
+    def _write_log(self, tag: str, line: str) -> None:
+        if self._logfile:
+            try:
+                self._logfile.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} [{tag}] {line}\n")
+            except OSError:
+                pass
+
     @property
     def ovms(self) -> str | None:
         return self.settings.find_ovms()
@@ -402,7 +430,10 @@ class Backend(QObject):
 
     def pull(self, source: str, device: str = "", task: str = "", gguf_filename: str = "") -> None:
         ovms = self.ovms
-        if self.pulling() or not ovms:
+        if self.pulling():
+            return
+        if not ovms:
+            self.pull_log.emit("Exécutable ovms introuvable (voir Réglages).")
             self.pull_finished.emit(False, source)
             return
         self.ensure_repo()
@@ -421,11 +452,13 @@ class Backend(QObject):
         proc.setProcessEnvironment(self._env())
         proc.readyReadStandardOutput.connect(lambda: self._drain(proc, self.pull_log))
         proc.finished.connect(self._on_pull_done)
-        proc.errorOccurred.connect(
-            lambda e: e == QProcess.FailedToStart and self._on_pull_done(1, None))
+        proc.errorOccurred.connect(lambda e: e == QProcess.FailedToStart and (
+            self.pull_log.emit(f"Impossible de lancer ovms : {proc.errorString()}"),
+            self._on_pull_done(-1, None)))
         self.pull_proc = proc
         self.pull_log.emit("$ " + shlex.join([ovms, *args]))
         proc.start(ovms, args)
+        self._pull_timer.start()
 
     def cancel_pull(self) -> None:
         if self.pull_proc:
@@ -437,6 +470,7 @@ class Backend(QObject):
         if proc is None:
             return
         proc.deleteLater()
+        self._pull_timer.stop()
         name = self.pull_name
         ok = code == 0 and (self.settings.repo / name / "graph.pbtxt").exists()
         if ok:

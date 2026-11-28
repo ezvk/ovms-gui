@@ -33,14 +33,22 @@ assert be.supports("idle_unload_timeout_seconds") and "FAKE" in be.version()
 assert "--idle_unload_timeout_seconds" in be.server_args() and "127.0.0.1" in be.server_args()
 
 # pull -> activé automatiquement
+prog = []; be.pull_progress.connect(prog.append)
 w.models.source.setText("OpenVINO/Qwen3-test-ov"); w.models.on_pull_clicked()
+assert w.models.progress_label.text() == "Connexion…"
 wait(lambda: not be.pulling(), what="pull")
+from ovms_gui.models_page import repo_total_size
+info = {"siblings": [{"rfilename": "a.Q4_K_M.gguf", "size": 10}, {"rfilename": "a.Q8_0.gguf", "size": 99}, {"rfilename": "README.md", "size": 1}]}
+assert repo_total_size(info) == 110 and repo_total_size(info, "a.Q4_K_M.gguf") == 11
+w.models._pull_total = 4096; w.models._on_pull_progress(2048); assert w.models.progress.value() == 500
+log = (tmp / "data/ovms-gui/logs/ovms-gui.log").read_text(); assert "[pull] $" in log and "downloading 3/3" in log
 ms = be.local_models(); assert [m.name for m in ms] == ["OpenVINO/Qwen3-test-ov"], ms
 assert ms[0].enabled and ms[0].task == "text_generation" and ms[0].size >= 2048
 assert w.models.table.rowCount() == 1 and w.chat.model_box.currentText() == "OpenVINO/Qwen3-test-ov"
 # pull en échec
 w.models.source.setText("x/inexistant"); w.models.on_pull_clicked()
 wait(lambda: not be.pulling()); assert "Échec" in w.models.log.toPlainText()
+assert "Échec" in w.models.progress_label.text()
 assert w.models.pull_btn.text() == "Télécharger"
 
 # chat serveur arrêté -> démarrage automatique puis réponse en streaming
