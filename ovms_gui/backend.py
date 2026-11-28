@@ -65,6 +65,69 @@ class LocalModel:
     enabled: bool = False
     served: bool = False
     size: int = 0
+    linked: bool = False        # importé : liens vers un dossier existant, pas une copie
+
+
+def is_model_dir(path: Path) -> bool:
+    """Vrai si le dossier contient un modèle OpenVINO (fichiers IR openvino_*.xml)."""
+    try:
+        return any(path.glob("openvino_*.xml"))
+    except OSError:
+        return False
+
+
+def find_model_dirs(root: Path, max_depth: int = 3) -> list[Path]:
+    """Dossiers de modèles sous root (root compris), sans descendre dans un modèle trouvé."""
+    found: list[Path] = []
+
+    def walk(d: Path, depth: int) -> None:
+        if is_model_dir(d):
+            found.append(d)
+            return
+        if depth >= max_depth:
+            return
+        try:
+            subdirs = sorted(p for p in d.iterdir() if p.is_dir() and not p.name.startswith("."))
+        except OSError:
+            return
+        for p in subdirs:
+            walk(p, depth + 1)
+
+    walk(root, 0)
+    return found
+
+
+def guess_task(path: Path) -> str:
+    """Tâche OVMS probable d'un dossier de modèle : graph.pbtxt, sinon fichiers et config.json."""
+    graph = path / "graph.pbtxt"
+    if graph.is_file():
+        text = graph.read_text(encoding="utf-8", errors="replace")
+        task = next((t for calc, t in TASKS.items() if calc in text), "")
+        if task:
+            return task
+    if (path / "openvino_encoder_model.xml").exists() and (path / "openvino_decoder_model.xml").exists():
+        return "speech2text"
+    try:
+        cfg = json.loads((path / "config.json").read_text(encoding="utf-8"))
+        archs = cfg.get("architectures") or []
+    except (OSError, ValueError, AttributeError):
+        archs = []
+    generative = ("ForCausalLM", "ForConditionalGeneration", "LMHeadModel")
+    if (path / "openvino_model.xml").exists() and archs and not any(
+            a.endswith(generative) for a in archs):
+        if any(a.endswith("ForSequenceClassification") for a in archs):
+            return "rerank"
+        return "embeddings"
+    return "text_generation"
+
+
+def graph_device(path: Path) -> str:
+    try:
+        text = (path / "graph.pbtxt").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return ""
+    m = re.search(r'(?:target_)?device:\s*"([^"]*)"', text)
+    return m.group(1) if m else ""
 
 
 def human_size(n: float) -> str:
@@ -76,11 +139,12 @@ def human_size(n: float) -> str:
 
 
 def dir_size(path: Path) -> int:
+    """Taille des fichiers, liens suivis (un modèle importé compte pour sa vraie taille)."""
     total = 0
-    for root, _dirs, files in os.walk(path):
+    for root, _dirs, files in os.walk(path, followlinks=True):
         for f in files:
             try:
-                total += os.lstat(os.path.join(root, f)).st_size
+                total += os.stat(os.path.join(root, f)).st_size
             except OSError:
                 pass
     return total
@@ -374,7 +438,8 @@ class Backend(QObject):
             task = next((t for calc, t in TASKS.items() if calc in text), "")
             m = re.search(r'(?:target_)?device:\s*"([^"]*)"', text)
             model = LocalModel(name, path, task, m.group(1) if m else "",
-                               name in enabled, name in self.served)
+                               name in enabled, name in self.served,
+                               linked=any(p.is_symlink() for p in path.iterdir()))
             if with_size:
                 model.size = self._cached_size(path)
             models.append(model)
@@ -428,6 +493,59 @@ class Backend(QObject):
             return False, str(e)
         self.models_changed.emit()
         return True, ""
+
+    def import_local(self, source: Path, name: str, task: str, device: str = "",
+                     options: str = "") -> tuple[bool, str]:
+        """Ajoute un modèle déjà présent sur le disque, sans le copier.
+
+        Le dossier du dépôt reçoit un lien vers chaque fichier du modèle et son propre
+        graph.pbtxt : le dossier d'origine n'est jamais modifié (il peut appartenir à un
+        autre utilisateur ou servir à un autre serveur). Supprimer le modèle ensuite ne
+        retire que les liens.
+        """
+        source = Path(source).expanduser().resolve()
+        parts = Path(name).parts
+        if not name or Path(name).is_absolute() or ".." in parts or not 1 <= len(parts) <= 2:
+            return False, "Nom invalide : « modèle » ou « organisation/modèle »."
+        if not is_model_dir(source):
+            return False, f"Aucun modèle OpenVINO (openvino_*.xml) dans {source}."
+        self.ensure_repo()
+        repo = self.settings.repo.resolve()
+        dest = repo / name
+        if dest.exists():
+            return False, f"« {name} » existe déjà dans le dossier des modèles."
+        if source == dest or repo in source.parents:
+            return False, "Ce dossier est déjà dans le dossier des modèles."
+        try:
+            dest.mkdir(parents=True)
+            for entry in sorted(source.iterdir()):
+                if entry.name != "graph.pbtxt":
+                    os.symlink(entry, dest / entry.name)
+        except OSError as e:
+            shutil.rmtree(dest, ignore_errors=True)
+            return False, str(e)
+
+        source_graph = source / "graph.pbtxt"
+        if source_graph.is_file() and not options.strip() and device in ("", graph_device(source)):
+            # Graphe d'origine tel quel (il peut porter des réglages propres au modèle).
+            # Une copie, pas un lien : « Changer de périphérique » le réécrira.
+            shutil.copyfile(source_graph, dest / "graph.pbtxt")
+            ok, out = True, ""
+        elif not self.supports("--configure"):
+            ok, out = False, "Cette version d'ovms ne propose pas --configure."
+        else:
+            args = ["--configure", "--model_path", str(dest), "--task", task]
+            if device:
+                args += ["--target_device", device]
+            ok, out = self._run(args + shlex.split(options))
+            ok = ok and (dest / "graph.pbtxt").is_file()
+        if not ok:
+            shutil.rmtree(dest, ignore_errors=True)   # liens seulement : la source reste
+            if dest.parent != repo and not any(dest.parent.iterdir()):
+                dest.parent.rmdir()
+            self.models_changed.emit()
+            return False, out or "ovms --configure a échoué."
+        return self.enable(name)
 
     def set_device(self, name: str, device: str) -> tuple[bool, str]:
         """Change le périphérique d'un modèle (réécrit graph.pbtxt via --configure)."""

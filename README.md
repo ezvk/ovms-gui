@@ -9,6 +9,11 @@ le serveur en arrière-plan, plus une fenêtre pour gérer les modèles et discu
   laisse l'application dans le tray ; « Quitter » arrête aussi le serveur.
 - **Modèles** : recherche sur Hugging Face (format OpenVINO ou GGUF), téléchargement avec reprise
   (`ovms --pull`), choix CPU / GPU / NPU, activation, suppression.
+- **Import** : « Importer… » ajoute des modèles OpenVINO déjà présents sur le disque (un dossier
+  de modèles ou un dossier qui en contient, par ex. `/var/lib/ovmodels`) sans les copier : le
+  dépôt reçoit des liens vers leurs fichiers et son propre `graph.pbtxt` (`ovms --configure`,
+  options par modèle), le dossier d'origine n'est jamais modifié et « Supprimer » ne retire que
+  les liens.
 - **Chat** : streaming sur l'API OpenAI d'OVMS (`/v3/chat/completions`), affichage de la réflexion
   et du débit en tokens/s. Le serveur est démarré automatiquement au premier message.
 - **Réglages** : port, dossier des modèles, exposition réseau, déchargement après inactivité,
@@ -25,6 +30,9 @@ Seule dépendance Python : PySide6 (Qt 6). Sous NixOS, sans `install.sh` :
 `nix-shell -p "python3.withPackages (ps: [ ps.pyside6 ])" --run "python -m ovms_gui"`.
 
 ### OVMS lui-même
+
+OVMS doit voir les pilotes : si « Available devices » n'annonce que `CPU`, il ne trouve ni le
+chargeur level-zero ni les ICD OpenCL (`OCL_ICD_VENDORS`), par ex. sous NixOS hors d'un service.
 
 L'application cherche `ovms` dans le `PATH`, puis dans `~/.local/share/ovms-gui/ovms/bin`,
 `~/ovms/bin`, `~/intel/ovms/bin` et `/opt/ovms/bin`. Sinon : Réglages → « Installer OVMS… »

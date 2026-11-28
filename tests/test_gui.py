@@ -70,6 +70,51 @@ ok, out = be.delete("OpenVINO/Qwen3-test-ov"); assert ok, out
 assert be.local_models() == [] and not (s.repo / "OpenVINO").exists()
 assert be.delete("../..")[0] is False
 
+# import de modèles déjà présents : liens, graphe propre, source intacte
+src = tmp / "systeme"
+llm = src / "OpenVINO" / "Llm-int4-ov"; llm.mkdir(parents=True)
+(llm / "openvino_model.xml").write_text("<net/>"); (llm / "openvino_model.bin").write_bytes(b"y" * 4096)
+(llm / "config.json").write_text('{"architectures": ["Qwen3MoeForCausalLM"]}')
+emb = src / "microsoft" / "emb-int8-ov"; emb.mkdir(parents=True)
+(emb / "openvino_model.xml").write_text("<net/>"); (emb / "config.json").write_text('{"architectures": ["Qwen3Model"]}')
+asr = src / "OpenVINO" / "asr-ov"; asr.mkdir(parents=True)
+for f in ("openvino_encoder_model.xml", "openvino_decoder_model.xml"): (asr / f).write_text("<net/>")
+(asr / "graph.pbtxt").write_text('node { calculator: "S2tCalculator"\n device: "NPU" }')
+(src / "banc").mkdir(); (src / "banc" / "notes.txt").write_text("pas un modèle")
+assert B.find_model_dirs(src) == [llm, asr, emb], B.find_model_dirs(src)
+assert [B.guess_task(d) for d in (llm, emb, asr)] == ["text_generation", "embeddings", "speech2text"]
+avant = sorted(p.name for p in llm.iterdir())
+
+from ovms_gui.models_page import ImportDialog, import_name
+assert import_name(llm, src) == "OpenVINO/Llm-int4-ov" and import_name(llm, llm) == "OpenVINO/Llm-int4-ov"
+dlg = ImportDialog(src, B.find_model_dirs(src), set(), "")
+assert dlg.table.cellWidget(1, 4).currentData() == "NPU"          # périphérique lu dans graph.pbtxt
+assert dlg.table.cellWidget(2, 3).currentData() == "embeddings"
+dlg.table.cellWidget(0, 4).setCurrentIndex(dlg.table.cellWidget(0, 4).findData("GPU"))
+dlg.table.item(0, 5).setText("--reasoning_parser qwen3")
+assert w.models.import_from(src, dlg) == []
+ms = {m.name: m for m in be.local_models()}
+assert set(ms) == {"OpenVINO/asr-ov", "OpenVINO/Llm-int4-ov", "microsoft/emb-int8-ov"}, ms
+assert all(m.linked and m.enabled for m in ms.values())
+assert ms["OpenVINO/Llm-int4-ov"].device == "GPU" and ms["OpenVINO/Llm-int4-ov"].size >= 4096
+assert ms["microsoft/emb-int8-ov"].task == "embeddings"
+assert ms["OpenVINO/asr-ov"].task == "speech2text" and ms["OpenVINO/asr-ov"].device == "NPU"
+assert not (s.repo / "OpenVINO/asr-ov/graph.pbtxt").is_symlink()   # copie : la source reste intacte
+assert w.models.table.rowCount() == 3 and "(lié)" in w.models.table.item(1, 3).text()
+assert "OpenVINO/Llm-int4-ov" in be.chat_models() and "microsoft/emb-int8-ov" not in be.chat_models()
+# déjà importé, nom invalide, option refusée par ovms : erreur propre, rien ne reste
+assert be.import_local(llm, "OpenVINO/Llm-int4-ov", "text_generation")[0] is False
+assert be.import_local(llm, "../x", "text_generation")[0] is False
+ok, out = be.import_local(llm, "autre/Llm", "text_generation", "CPU", "--bad_option")
+assert not ok and "bad_option" in out and not (s.repo / "autre").exists()
+# changer de périphérique réécrit le graphe du dépôt, pas celui de la source
+ok, out = be.set_device("OpenVINO/asr-ov", "CPU"); assert ok, out
+assert "NPU" in (asr / "graph.pbtxt").read_text()
+# retirer un modèle importé ne supprime que les liens
+for n in list(ms): assert be.delete(n)[0]
+assert be.local_models() == [] and sorted(p.name for p in llm.iterdir()) == avant
+assert (llm / "openvino_model.bin").stat().st_size == 4096 and (asr / "graph.pbtxt").exists()
+
 # erreur HTTP côté chat
 w.chat.model_box.addItem("casse"); w.chat.input.setPlainText("x"); w.chat.on_send_clicked()
 wait(lambda: w.chat.reply is None and w.chat.bubble is None, what="chat error")

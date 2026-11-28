@@ -4,18 +4,98 @@ from __future__ import annotations
 
 import json
 import time
+from pathlib import Path
 from urllib.parse import quote, urlencode
 
 from PySide6.QtCore import Qt, QTimer, QUrl
 from PySide6.QtNetwork import QNetworkReply, QNetworkRequest
-from PySide6.QtWidgets import (QAbstractItemView, QCheckBox, QComboBox, QGroupBox, QHBoxLayout,
+from PySide6.QtWidgets import (QAbstractItemView, QCheckBox, QComboBox, QDialog,
+                               QDialogButtonBox, QFileDialog, QGroupBox, QHBoxLayout,
                                QHeaderView, QLabel, QLineEdit, QListWidget, QListWidgetItem,
                                QMessageBox, QPlainTextEdit, QProgressBar, QPushButton, QSplitter,
                                QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget)
 
-from .backend import TASK_LABELS, Backend, human_size
+from .backend import (TASK_LABELS, Backend, find_model_dirs, graph_device, guess_task,
+                      human_size)
 
 DEVICES = [("Auto", ""), ("CPU", "CPU"), ("GPU", "GPU"), ("NPU", "NPU")]
+IMPORT_TASKS = ["text_generation", "embeddings", "rerank", "speech2text", "text2speech",
+                "image_generation"]
+
+
+def import_name(model_dir: Path, root: Path) -> str:
+    """Nom proposé : chemin relatif au dossier choisi, au plus « organisation/modèle »."""
+    rel = model_dir.relative_to(root).parts if model_dir != root else ()
+    parts = list(rel[-2:]) if rel else [model_dir.parent.name, model_dir.name]
+    return "/".join(p for p in parts if p)
+
+
+class ImportDialog(QDialog):
+    """Choix des modèles à importer d'un dossier existant (liens, pas de copie)."""
+
+    COLS = ["", "Dossier", "Nom", "Type", "Périphérique", "Options --configure"]
+
+    def __init__(self, root: Path, dirs: list[Path], installed: set[str], default_device: str,
+                 parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("Importer des modèles locaux")
+        self.resize(1000, 420)
+        self.dirs = dirs
+        self.table = QTableWidget(len(dirs), len(self.COLS))
+        self.table.setHorizontalHeaderLabels(self.COLS)
+        self.table.verticalHeader().hide()
+        hh = self.table.horizontalHeader()
+        for c in range(len(self.COLS)):
+            hh.setSectionResizeMode(c, QHeaderView.ResizeToContents)
+        hh.setSectionResizeMode(5, QHeaderView.Stretch)
+        for row, d in enumerate(dirs):
+            name = import_name(d, root)
+            check = QTableWidgetItem()
+            check.setFlags(Qt.ItemIsUserCheckable | Qt.ItemIsEnabled)
+            check.setCheckState(Qt.Unchecked if name in installed else Qt.Checked)
+            self.table.setItem(row, 0, check)
+            src = QTableWidgetItem(str(d))
+            src.setFlags(Qt.ItemIsEnabled)
+            self.table.setItem(row, 1, src)
+            self.table.setItem(row, 2, QTableWidgetItem(name))
+            task = QComboBox()
+            for t in IMPORT_TASKS:
+                task.addItem(TASK_LABELS.get(t, t), t)
+            task.setCurrentIndex(max(0, task.findData(guess_task(d))))
+            self.table.setCellWidget(row, 3, task)
+            dev = QComboBox()
+            for label, value in DEVICES:
+                dev.addItem(label, value)
+            wanted = graph_device(d) or default_device
+            dev.setCurrentIndex(max(0, dev.findData(wanted.split(".")[0])))
+            self.table.setCellWidget(row, 4, dev)
+            self.table.setItem(row, 5, QTableWidgetItem(""))
+
+        note = QLabel("Les fichiers restent où ils sont : le dossier des modèles reçoit des liens "
+                      "et son propre graph.pbtxt. Options : par ex. « --reasoning_parser qwen3 "
+                      "--tool_parser hermes3 » ou « --pooling LAST ».")
+        note.setWordWrap(True)
+        buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        buttons.button(QDialogButtonBox.Ok).setText("Importer")
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        lay = QVBoxLayout(self)
+        lay.addWidget(QLabel(f"Modèles trouvés sous {root} :"))
+        lay.addWidget(self.table)
+        lay.addWidget(note)
+        lay.addWidget(buttons)
+
+    def selection(self) -> list[tuple[Path, str, str, str, str]]:
+        """(source, nom, tâche, périphérique, options) des lignes cochées."""
+        out = []
+        for row, d in enumerate(self.dirs):
+            if self.table.item(row, 0).checkState() != Qt.Checked:
+                continue
+            out.append((d, self.table.item(row, 2).text().strip(),
+                        self.table.cellWidget(row, 3).currentData(),
+                        self.table.cellWidget(row, 4).currentData(),
+                        self.table.item(row, 5).text().strip()))
+        return out
 
 
 class ModelsPage(QWidget):
@@ -47,7 +127,11 @@ class ModelsPage(QWidget):
         self.device_btn.clicked.connect(self.change_device)
         self.delete_btn = QPushButton("Supprimer")
         self.delete_btn.clicked.connect(self.delete_selected)
+        self.import_btn = QPushButton("Importer…")
+        self.import_btn.setToolTip("Ajouter des modèles OpenVINO déjà présents sur le disque, sans les copier")
+        self.import_btn.clicked.connect(self.import_clicked)
         actions = QHBoxLayout()
+        actions.addWidget(self.import_btn)
         actions.addWidget(self.toggle_btn)
         actions.addStretch(1)
         actions.addWidget(self.device_box)
@@ -151,8 +235,8 @@ class ModelsPage(QWidget):
         self.table.setRowCount(len(models))
         for row, m in enumerate(models):
             state = "Servi" if m.served else ("Activé" if m.enabled else "Désactivé")
-            cells = [m.name, TASK_LABELS.get(m.task, m.task), m.device or "Auto",
-                     human_size(m.size), state]
+            size = human_size(m.size) + (" (lié)" if m.linked else "")
+            cells = [m.name, TASK_LABELS.get(m.task, m.task), m.device or "Auto", size, state]
             for col, text in enumerate(cells):
                 self.table.setItem(row, col, QTableWidgetItem(text))
             if m.name == selected:
@@ -194,12 +278,45 @@ class ModelsPage(QWidget):
         m = self._models.get(self._selected_name())
         if not m:
             return
-        answer = QMessageBox.question(
-            self, "Supprimer le modèle",
-            f"Supprimer définitivement « {m.name} » ({human_size(m.size)}) du disque ?")
+        question = (f"Retirer « {m.name} » ? Seuls les liens sont supprimés : les fichiers "
+                    "d'origine restent en place." if m.linked else
+                    f"Supprimer définitivement « {m.name} » ({human_size(m.size)}) du disque ?")
+        answer = QMessageBox.question(self, "Supprimer le modèle", question)
         if answer == QMessageBox.Yes:
             ok, out = self.backend.delete(m.name)
             self._report(ok, out, "Suppression du modèle")
+
+    def import_clicked(self) -> None:
+        start = "/var/lib/ovmodels" if Path("/var/lib/ovmodels").is_dir() else str(Path.home())
+        folder = QFileDialog.getExistingDirectory(self, "Dossier contenant des modèles OpenVINO",
+                                                  start)
+        if folder:
+            self.import_from(Path(folder))
+
+    def import_from(self, root: Path, dialog: ImportDialog | None = None) -> list[str]:
+        """Propose les modèles trouvés sous root ; renvoie les erreurs (vide = tout est bon)."""
+        repo = self.backend.settings.repo.resolve()
+        dirs = [d for d in find_model_dirs(root.resolve()) if repo not in d.parents]
+        if not dirs:
+            QMessageBox.information(self, "Importer", f"Aucun modèle OpenVINO trouvé sous {root}.")
+            return []
+        if dialog is None:
+            dialog = ImportDialog(root.resolve(), dirs, set(self._models),
+                                  self.backend.settings["default_device"], self)
+            if dialog.exec() != QDialog.Accepted:
+                return []
+        if not self.backend.ovms:            # --configure et --add_to_config
+            QMessageBox.warning(self, "Importer", "Exécutable ovms introuvable : configurez-le dans Réglages.")
+            return []
+        errors = []
+        for src, name, task, device, options in dialog.selection():
+            ok, out = self.backend.import_local(src, name, task, device, options)
+            if not ok:
+                errors.append(f"{name} : {out}")
+        self.refresh()
+        if errors:
+            QMessageBox.warning(self, "Importer", "\n\n".join(errors))
+        return errors
 
     # ----------------------------------------------------------------- recherche
     def _hf(self) -> str:

@@ -24,10 +24,15 @@ if "--pull" in a:
     (d / "openvino_model.bin").write_bytes(b"x" * 2048)
     (d / "graph.pbtxt").write_text('node { calculator: "HttpLLMCalculator"\n device: "%s" }' % (opt("--target_device") or "CPU"))
     sys.exit(0)
+CALC = {"text_generation": "HttpLLMCalculator", "embeddings": "EmbeddingsCalculator",
+        "speech2text": "S2tCalculator"}
 if "--configure" in a:
     if "--model_name" in a: print("error parsing options - --model_name cannot be used with --configure"); sys.exit(1)
+    if "--bad_option" in a: print("error: unknown option --bad_option"); sys.exit(1)
     g = Path(opt("--model_path")) / "graph.pbtxt"
-    g.write_text('node { calculator: "HttpLLMCalculator"\n device: "%s" }' % opt("--target_device")); sys.exit(0)
+    g.write_text('node { calculator: "%s"\n device: "%s" }'
+                 % (CALC.get(opt("--task"), "HttpLLMCalculator"), opt("--target_device", "")))
+    sys.exit(0)
 if "--add_to_config" in a or "--remove_from_config" in a:
     cfg = opt("--config_path"); c = load(cfg); name = opt("--model_name")
     lst = [m for m in c.get("mediapipe_config_list", []) if m["name"] != name]
