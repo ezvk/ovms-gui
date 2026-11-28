@@ -435,7 +435,7 @@ class Backend(QObject):
             return False, ("Cette version d'ovms ne propose pas --configure : "
                            "retéléchargez le modèle avec le périphérique voulu.")
         ok, out = self._run(["--configure", "--model_path", str(self.settings.repo / name),
-                             "--model_name", name, "--target_device", device])
+                             "--target_device", device])
         if ok and self.state in (RUNNING, EXTERNAL):
             self.nam.post(self.request("/v1/config/reload", 60000), b"")
         self.models_changed.emit()

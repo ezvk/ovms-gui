@@ -25,6 +25,7 @@ if "--pull" in a:
     (d / "graph.pbtxt").write_text('node { calculator: "HttpLLMCalculator"\n device: "%s" }' % (opt("--target_device") or "CPU"))
     sys.exit(0)
 if "--configure" in a:
+    if "--model_name" in a: print("error parsing options - --model_name cannot be used with --configure"); sys.exit(1)
     g = Path(opt("--model_path")) / "graph.pbtxt"
     g.write_text('node { calculator: "HttpLLMCalculator"\n device: "%s" }' % opt("--target_device")); sys.exit(0)
 if "--add_to_config" in a or "--remove_from_config" in a:
