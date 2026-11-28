@@ -161,7 +161,8 @@ class Backend(QObject):
         ovms = self.ovms
         if ovms:
             lib = Path(ovms).resolve().parent.parent / "lib"
-            if lib.is_dir():
+            # uniquement le dossier lib du paquet OVMS, jamais un ~/.local/lib ou /usr/lib quelconque
+            if lib.is_dir() and any(lib.glob("libopenvino*")):
                 old = env.value("LD_LIBRARY_PATH", "")
                 env.insert("LD_LIBRARY_PATH", f"{lib}:{old}" if old else str(lib))
         env.insert("OVMS_MODEL_REPOSITORY_PATH", str(self.settings.repo))
@@ -238,6 +239,20 @@ class Backend(QObject):
             args += shlex.split(s["extra_args"])
         return args
 
+    def gpu_diagnostic(self) -> list[str]:
+        """Ce dont OpenVINO a besoin pour voir un GPU, tel que le verra le processus ovms."""
+        env = self._env()
+        nodes = sorted(Path("/dev/dri").glob("renderD*")) if Path("/dev/dri").is_dir() else []
+        access = ", ".join(f"{n.name}:{'ok' if os.access(n, os.R_OK | os.W_OK) else 'accès refusé'}"
+                           for n in nodes) or "aucun"
+        icd_dir = Path(env.value("OCL_ICD_VENDORS", "") or "/etc/OpenCL/vendors")
+        icds = sorted(p.name for p in icd_dir.glob("*.icd")) if icd_dir.is_dir() else []
+        return [
+            f"GPU : nœuds de rendu = {access}",
+            f"GPU : pilotes OpenCL ({icd_dir}) = {', '.join(icds) or 'aucun'}",
+            f"GPU : LD_LIBRARY_PATH = {env.value('LD_LIBRARY_PATH', '') or '(vide)'}",
+        ]
+
     def is_managed(self) -> bool:
         return self.proc.state() != QProcess.NotRunning
 
@@ -253,6 +268,8 @@ class Backend(QObject):
         args = self.server_args()
         self.last_command = shlex.join([ovms, *args])
         self.log_line.emit(f"[ovms-gui] $ {self.last_command}")
+        for line in self.gpu_diagnostic():
+            self.log_line.emit("[ovms-gui] " + line)
         self._crashed = False
         self._stopping = False
         self.proc.setProcessEnvironment(self._env())
