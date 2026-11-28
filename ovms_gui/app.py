@@ -13,7 +13,7 @@ from PySide6.QtNetwork import QLocalServer, QLocalSocket
 from PySide6.QtWidgets import QApplication, QMainWindow, QMenu, QSystemTrayIcon, QTabWidget
 
 from . import APP_NAME, __version__
-from .backend import ERROR, EXTERNAL, RUNNING, STARTING, STATE_LABELS, Backend
+from .backend import ERROR, EXTERNAL, RUNNING, STARTING, STATE_LABELS, STOPPED, Backend
 from .chat import ChatPage
 from .config import Settings
 from .icons import app_icon
@@ -159,6 +159,12 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog=APP_NAME, description="Interface de bureau pour OpenVINO Model Server")
     parser.add_argument("--hidden", action="store_true", help="démarrer réduit dans la zone de notification")
     parser.add_argument("--version", action="version", version=f"{APP_NAME} {__version__}")
+    remote = parser.add_mutually_exclusive_group()
+    remote.add_argument("--stop-server", action="store_true",
+                        help="arrêter le serveur OVMS de l'instance en cours (libère le GPU) et attendre l'arrêt")
+    remote.add_argument("--start-server", action="store_true",
+                        help="démarrer le serveur OVMS (lance l'application dans le tray si besoin)")
+    remote.add_argument("--status", action="store_true", help="afficher l'état du serveur")
     args, qt_args = parser.parse_known_args(sys.argv[1:] if argv is None else argv)
 
     app = QApplication([APP_NAME, *qt_args])
@@ -171,12 +177,25 @@ def main(argv: list[str] | None = None) -> int:
 
     # --- instance unique : un second lancement ré-affiche la fenêtre existante ---
     socket_name = f"{APP_NAME}-{os.getuid()}"
+    command = ("stop" if args.stop_server else "start" if args.start_server
+               else "status" if args.status else "show")
     probe = QLocalSocket()
     probe.connectToServer(socket_name)
     if probe.waitForConnected(300):
-        probe.write(b"show")
+        probe.write(command.encode() + b"\n")
         probe.waitForBytesWritten(300)
+        if command != "show":
+            answer = b""
+            while b"\n" not in answer and probe.waitForReadyRead(30000):
+                answer += bytes(probe.readAll())
+            print(answer.decode().strip() or "pas de réponse")
+            return 0 if answer.strip() else 1
         return 0
+    if command in ("stop", "status"):          # aucune instance : rien à arrêter
+        print(STOPPED)
+        return 0
+    if command == "start":
+        args.hidden = True
     QLocalServer.removeServer(socket_name)
     ipc = QLocalServer()
     ipc.listen(socket_name)
@@ -184,7 +203,29 @@ def main(argv: list[str] | None = None) -> int:
     settings = Settings()
     backend = Backend(settings)
     window = MainWindow(backend)
-    ipc.newConnection.connect(lambda: (ipc.nextPendingConnection().deleteLater(), window.bring_up()))
+
+    def on_ipc() -> None:
+        conn = ipc.nextPendingConnection()
+
+        def handle() -> None:
+            if not conn.canReadLine():
+                return
+            cmd = bytes(conn.readLine()).decode().strip()
+            if cmd == "stop":
+                window.chat.stop()
+                backend.stop(wait=True)        # ne répond qu'une fois le GPU réellement libéré
+            elif cmd == "start":
+                backend.start()
+            elif cmd != "status":
+                window.bring_up()
+            state = STOPPED if cmd == "stop" and not backend.is_managed() else backend.state
+            conn.write(state.encode() + b"\n")
+            conn.flush()
+            conn.disconnectFromServer()
+        conn.readyRead.connect(handle)
+        conn.disconnected.connect(conn.deleteLater)
+        handle()
+    ipc.newConnection.connect(on_ipc)
 
     tray = None
     if QSystemTrayIcon.isSystemTrayAvailable():
@@ -207,7 +248,7 @@ def main(argv: list[str] | None = None) -> int:
         window.show()
     if not backend.ovms:
         window.show_tab(window.settings_page)
-    elif settings["start_server_on_launch"]:
+    elif settings["start_server_on_launch"] or args.start_server:
         QTimer.singleShot(600, lambda: backend.state != EXTERNAL and backend.start())
 
     def shutdown() -> None:

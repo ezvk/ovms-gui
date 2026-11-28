@@ -57,6 +57,21 @@ URL de base : `http://localhost:8000/v3` (compatible OpenAI, clé quelconque). C
 « Accessible depuis le réseau » pour l'ouvrir au réseau local ou au tailnet : l'API n'a alors
 aucune authentification, sauf à ajouter `--api_key_file <fichier>` dans « Options ovms en plus ».
 
+## Laisser la place à une autre application (ex. geshtu)
+
+ovms-gui sert aux expériences ; quand un outil de travail a besoin du GPU ou du port, il peut
+piloter l'instance en cours sans la fermer :
+
+```sh
+ovms-gui --stop-server    # arrête OVMS, ne rend la main qu'une fois le serveur arrêté ; affiche « stopped »
+ovms-gui --start-server   # le relance (lance ovms-gui dans le tray s'il ne tournait pas)
+ovms-gui --status         # stopped | starting | running | external | error
+```
+
+`--stop-server` et `--status` ne lancent jamais l'application : sans instance, ils répondent
+`stopped` tout de suite. Si un autre OVMS occupe déjà le port, ovms-gui l'affiche comme
+« lancé hors de l'application » et ne démarre pas le sien.
+
 ## Fichiers
 
 | Quoi | Où |
