@@ -1,0 +1,285 @@
+"""Fenêtre de chat : API OpenAI d'OVMS (/v3/chat/completions) en streaming."""
+
+from __future__ import annotations
+
+import json
+import time
+
+from PySide6.QtCore import QEvent, Qt, QTimer
+from PySide6.QtNetwork import QNetworkReply, QNetworkRequest
+from PySide6.QtWidgets import (QComboBox, QFrame, QHBoxLayout, QLabel, QPushButton, QScrollArea,
+                               QSizePolicy, QTextEdit, QVBoxLayout, QWidget)
+
+from .backend import ERROR, EXTERNAL, RUNNING, Backend
+
+
+class Bubble(QFrame):
+    def __init__(self, role: str) -> None:
+        super().__init__()
+        self.role = role
+        self.setObjectName("user" if role == "user" else "assistant")
+        self.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Maximum)
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(12, 8, 12, 8)
+        lay.setSpacing(4)
+        self.think = QLabel()
+        self.think.setObjectName("think")
+        self.body = QLabel()
+        self.meta = QLabel()
+        self.meta.setObjectName("meta")
+        for lab in (self.think, self.body):
+            lab.setWordWrap(True)
+            lab.setTextInteractionFlags(Qt.TextSelectableByMouse | Qt.LinksAccessibleByMouse)
+            lab.setOpenExternalLinks(True)
+        self.body.setTextFormat(Qt.PlainText if role == "user" else Qt.MarkdownText)
+        self.think.setTextFormat(Qt.PlainText)
+        self.think.hide()
+        self.meta.hide()
+        lay.addWidget(self.think)
+        lay.addWidget(self.body)
+        lay.addWidget(self.meta)
+
+    def set_text(self, text: str, reasoning: str = "") -> None:
+        self.body.setText(text)
+        self.think.setVisible(bool(reasoning))
+        if reasoning:
+            self.think.setText("Réflexion : " + reasoning.strip())
+
+    def set_meta(self, text: str) -> None:
+        self.meta.setText(text)
+        self.meta.setVisible(bool(text))
+
+
+class ChatPage(QWidget):
+    def __init__(self, backend: Backend) -> None:
+        super().__init__()
+        self.backend = backend
+        self.messages: list[dict] = []
+        self.reply: QNetworkReply | None = None
+        self.bubble: Bubble | None = None
+        self._buf = b""
+        self._text = ""
+        self._reasoning = ""
+        self._usage: dict | None = None
+        self._t0 = 0.0
+        self._waiting_server = False
+        self._dirty = False
+
+        top = QHBoxLayout()
+        self.model_box = QComboBox()
+        self.model_box.setMinimumWidth(320)
+        self.new_btn = QPushButton("Nouvelle discussion")
+        self.new_btn.clicked.connect(self.clear)
+        top.addWidget(QLabel("Modèle :"))
+        top.addWidget(self.model_box, 1)
+        top.addWidget(self.new_btn)
+
+        self.area = QScrollArea()
+        self.area.setWidgetResizable(True)
+        self.area.setFrameShape(QFrame.NoFrame)
+        holder = QWidget()
+        self.col = QVBoxLayout(holder)
+        self.col.setContentsMargins(4, 4, 4, 4)
+        self.col.setSpacing(10)
+        self.hint = QLabel()
+        self.hint.setAlignment(Qt.AlignCenter)
+        self.hint.setWordWrap(True)
+        self.hint.setObjectName("meta")
+        self.col.addWidget(self.hint)
+        self.col.addStretch(1)
+        self.area.setWidget(holder)
+        bar = self.area.verticalScrollBar()
+        bar.rangeChanged.connect(lambda _a, b: self._stick and bar.setValue(b))
+        self._stick = True
+        bar.valueChanged.connect(lambda v: setattr(self, "_stick", v >= bar.maximum() - 4))
+
+        bottom = QHBoxLayout()
+        self.input = QTextEdit()
+        self.input.setPlaceholderText("Écrire un message…  (Entrée : envoyer, Maj+Entrée : nouvelle ligne)")
+        self.input.setFixedHeight(76)
+        self.input.setAcceptRichText(False)
+        self.input.installEventFilter(self)
+        self.send_btn = QPushButton("Envoyer")
+        self.send_btn.setDefault(True)
+        self.send_btn.setFixedHeight(76)
+        self.send_btn.clicked.connect(self.on_send_clicked)
+        bottom.addWidget(self.input, 1)
+        bottom.addWidget(self.send_btn)
+
+        lay = QVBoxLayout(self)
+        lay.addLayout(top)
+        lay.addWidget(self.area, 1)
+        lay.addLayout(bottom)
+
+        self.flush = QTimer(self)
+        self.flush.setInterval(60)
+        self.flush.timeout.connect(self._render)
+        backend.models_changed.connect(self.refresh_models)
+        backend.state_changed.connect(self._on_state)
+        self.refresh_models()
+
+    # ----------------------------------------------------------------- modèles
+    def refresh_models(self) -> None:
+        current = self.model_box.currentText()
+        names = self.backend.chat_models()
+        self.model_box.blockSignals(True)
+        self.model_box.clear()
+        self.model_box.addItems(names)
+        if current in names:
+            self.model_box.setCurrentText(current)
+        self.model_box.blockSignals(False)
+        self.hint.setText("Posez une question pour commencer." if names else
+                          "Aucun modèle de texte activé.\nTéléchargez-en un dans l'onglet « Modèles ».")
+        self.hint.setVisible(not self.messages)
+
+    # -------------------------------------------------------------------- saisie
+    def eventFilter(self, obj, event) -> bool:
+        if obj is self.input and event.type() == QEvent.KeyPress:
+            if event.key() in (Qt.Key_Return, Qt.Key_Enter) and not (event.modifiers() & Qt.ShiftModifier):
+                self.on_send_clicked()
+                return True
+        return super().eventFilter(obj, event)
+
+    def _add_bubble(self, role: str) -> Bubble:
+        b = Bubble(role)
+        row = QHBoxLayout()
+        if role == "user":
+            row.addStretch(1)
+            row.addWidget(b, 4)
+        else:
+            row.addWidget(b, 1)
+        self.col.insertLayout(self.col.count() - 1, row)
+        self.hint.hide()
+        self._stick = True
+        return b
+
+    def clear(self) -> None:
+        self.stop()
+        self.messages.clear()
+        while self.col.count() > 2:
+            item = self.col.takeAt(1)
+            lay = item.layout()
+            while lay and lay.count():
+                w = lay.takeAt(0).widget()
+                if w:
+                    w.deleteLater()
+        self.hint.show()
+
+    def on_send_clicked(self) -> None:
+        if self.reply is not None or self._waiting_server:
+            self.stop()
+            return
+        text = self.input.toPlainText().strip()
+        model = self.model_box.currentText()
+        if not text or not model:
+            return
+        self.input.clear()
+        self.messages.append({"role": "user", "content": text})
+        self._add_bubble("user").set_text(text)
+        self.bubble = self._add_bubble("assistant")
+        self.send_btn.setText("Arrêter")
+        if self.backend.state in (RUNNING, EXTERNAL):
+            self._post()
+        else:
+            self._waiting_server = True
+            self.bubble.set_text("*Démarrage du serveur…*")
+            self.backend.start()
+
+    def _on_state(self, state: str) -> None:
+        if not self._waiting_server:
+            return
+        if state in (RUNNING, EXTERNAL):
+            self._waiting_server = False
+            self._post()
+        elif state == ERROR:
+            self._waiting_server = False
+            self._finish(error="Le serveur n'a pas pu démarrer (voir l'onglet « Serveur »).")
+
+    # ------------------------------------------------------------------ requête
+    def _post(self) -> None:
+        messages = list(self.messages)
+        system = self.backend.settings["system_prompt"].strip()
+        if system:
+            messages.insert(0, {"role": "system", "content": system})
+        body = {"model": self.model_box.currentText(), "messages": messages, "stream": True,
+                "stream_options": {"include_usage": True}}
+        req = self.backend.request("/v3/chat/completions")
+        req.setHeader(QNetworkRequest.ContentTypeHeader, "application/json")
+        self._buf, self._text, self._reasoning, self._usage = b"", "", "", None
+        self._t0 = time.monotonic()
+        self.bubble.set_text("*…*")
+        self.reply = self.backend.nam.post(req, json.dumps(body).encode("utf-8"))
+        self.reply.readyRead.connect(self._on_data)
+        self.reply.finished.connect(self._on_finished)
+        self.flush.start()
+
+    def _on_data(self) -> None:
+        self._buf += bytes(self.reply.readAll())
+        while b"\n" in self._buf:
+            line, self._buf = self._buf.split(b"\n", 1)
+            line = line.strip()
+            if not line.startswith(b"data:"):
+                continue
+            payload = line[5:].strip()
+            if payload == b"[DONE]":
+                continue
+            try:
+                chunk = json.loads(payload)
+            except ValueError:
+                continue
+            if chunk.get("usage"):
+                self._usage = chunk["usage"]
+            for choice in chunk.get("choices") or []:
+                delta = choice.get("delta") or {}
+                self._text += delta.get("content") or ""
+                self._reasoning += delta.get("reasoning_content") or ""
+            self._dirty = True
+
+    def _render(self) -> None:
+        if self._dirty and self.bubble:
+            self._dirty = False
+            self.bubble.set_text(self._text or "*…*", self._reasoning)
+
+    def _on_finished(self) -> None:
+        reply, self.reply = self.reply, None
+        if reply is None:
+            return
+        error = ""
+        if reply.error() == QNetworkReply.OperationCanceledError:
+            pass
+        elif reply.error() != QNetworkReply.NoError:
+            detail = (self._buf + bytes(reply.readAll())).decode("utf-8", "replace").strip()
+            try:
+                detail = json.loads(detail).get("error", detail)
+            except (ValueError, AttributeError):
+                pass
+            error = f"{reply.errorString()}" + (f"\n{detail}" if detail else "")
+        reply.deleteLater()
+        self._finish(error)
+
+    def _finish(self, error: str = "") -> None:
+        self.flush.stop()
+        self.send_btn.setText("Envoyer")
+        if self.bubble is None:
+            return
+        if error:
+            self.bubble.set_text(self._text, self._reasoning)
+            self.bubble.set_meta("Erreur : " + error)
+            if not self._text and self.messages and self.messages[-1]["role"] == "user":
+                self.messages.pop()          # la question n'a pas eu de réponse : on peut la renvoyer
+        else:
+            self.bubble.set_text(self._text or "*(réponse vide)*", self._reasoning)
+            if self._text:
+                self.messages.append({"role": "assistant", "content": self._text})
+            dt = time.monotonic() - self._t0
+            tokens = (self._usage or {}).get("completion_tokens")
+            if tokens and dt > 0:
+                self.bubble.set_meta(f"{tokens} tokens · {tokens / dt:.1f} tokens/s")
+        self.bubble = None
+
+    def stop(self) -> None:
+        if self._waiting_server:
+            self._waiting_server = False
+            self._finish(error="Annulé.")
+        if self.reply is not None:
+            self.reply.abort()

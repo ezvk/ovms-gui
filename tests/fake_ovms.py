@@ -1,0 +1,60 @@
+#!/usr/bin/env python3
+"""Faux exécutable ovms pour tester l'interface sans OpenVINO (CLI + API /v3)."""
+import json, os, sys, time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+a = sys.argv[1:]
+def opt(name, default=None):
+    return a[a.index(name) + 1] if name in a else default
+
+HELP = "--rest_port --config_path --idle_unload_timeout_seconds --configure --pull --add_to_config"
+if "--help" in a: print(HELP); sys.exit(0)
+if "--version" in a: print("OpenVINO Model Server FAKE 2026.5"); sys.exit(0)
+
+def load(cfg):
+    try: return json.loads(Path(cfg).read_text())
+    except Exception: return {"model_config_list": []}
+
+if "--pull" in a:
+    name = opt("--model_name"); d = Path(opt("--model_repository_path")) / name
+    if "inexistant" in name: print("[ERROR] repository not found"); sys.exit(1)
+    d.mkdir(parents=True, exist_ok=True)
+    for i in range(3): print(f"[INFO] downloading {i+1}/3", flush=True); time.sleep(0.2)
+    (d / "openvino_model.bin").write_bytes(b"x" * 2048)
+    (d / "graph.pbtxt").write_text('node { calculator: "HttpLLMCalculator"\n device: "%s" }' % (opt("--target_device") or "CPU"))
+    sys.exit(0)
+if "--configure" in a:
+    g = Path(opt("--model_path")) / "graph.pbtxt"
+    g.write_text('node { calculator: "HttpLLMCalculator"\n device: "%s" }' % opt("--target_device")); sys.exit(0)
+if "--add_to_config" in a or "--remove_from_config" in a:
+    cfg = opt("--config_path"); c = load(cfg); name = opt("--model_name")
+    lst = [m for m in c.get("mediapipe_config_list", []) if m["name"] != name]
+    if "--add_to_config" in a: lst.append({"name": name, "base_path": name})
+    c["mediapipe_config_list"] = lst; Path(cfg).write_text(json.dumps(c)); sys.exit(0)
+
+cfg = opt("--config_path")
+class H(BaseHTTPRequestHandler):
+    def log_message(self, *x): pass
+    def do_GET(self):
+        names = [m["name"] for m in load(cfg).get("mediapipe_config_list", [])]
+        body = json.dumps({"object": "list", "data": [{"id": n, "object": "model"} for n in names]}).encode()
+        self.send_response(200); self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body))); self.end_headers(); self.wfile.write(body)
+    def do_POST(self):
+        req = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))) or b"{}")
+        if self.path.endswith("/reload"):
+            self.send_response(200); self.send_header("Content-Length", "2"); self.end_headers(); self.wfile.write(b"{}"); return
+        if req.get("model") == "casse":
+            body = b'{"error": "Mediapipe graph definition with requested name is not found"}'
+            self.send_response(404); self.send_header("Content-Length", str(len(body))); self.end_headers(); self.wfile.write(body); return
+        self.send_response(200); self.send_header("Content-Type", "text/event-stream"); self.end_headers()
+        last = req["messages"][-1]["content"]
+        def ev(d): self.wfile.write(b"data: " + json.dumps(d).encode() + b"\n\n"); self.wfile.flush()
+        ev({"choices": [{"delta": {"reasoning_content": "je pense"}}]})
+        for w in ["**Bonjour**", " — vous", " avez dit : ", last]:
+            ev({"choices": [{"delta": {"content": w}}]}); time.sleep(0.05)
+        ev({"choices": [], "usage": {"completion_tokens": 12}})
+        self.wfile.write(b"data: [DONE]\n\n")
+print("[INFO] Started REST server at", opt("--rest_bind_address"), opt("--rest_port"), flush=True)
+ThreadingHTTPServer((opt("--rest_bind_address", "127.0.0.1"), int(opt("--rest_port"))), H).serve_forever()

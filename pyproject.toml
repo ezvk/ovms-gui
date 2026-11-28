@@ -1,0 +1,16 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ovms-gui"
+version = "0.1.0"
+description = "Interface de bureau façon Ollama (tray, modèles, chat) pour OpenVINO Model Server"
+requires-python = ">=3.10"
+dependencies = ["PySide6-Essentials>=6.6"]
+
+[project.gui-scripts]
+ovms-gui = "ovms_gui.app:main"
+
+[tool.setuptools]
+packages = ["ovms_gui"]
