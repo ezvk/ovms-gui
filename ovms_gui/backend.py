@@ -130,6 +130,30 @@ def graph_device(path: Path) -> str:
     return m.group(1) if m else ""
 
 
+# Champs d'un graph.pbtxt que --configure réécrit de lui-même : jamais repassés en option.
+_GRAPH_OWN = {"models_path", "device", "target_device", "plugin_config"}
+
+
+def graph_options(path: Path) -> dict[str, str]:
+    """Les réglages du nœud (node_options) d'un graph.pbtxt : {"tool_parser": "gemma4", …}.
+
+    Sert à les repasser à --configure quand il réécrit le graphe : sans eux, un simple
+    changement de périphérique effaçait les parseurs d'outils et de raisonnement.
+    """
+    try:
+        text = (path / "graph.pbtxt").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return {}
+    m = re.search(r"node_options:\s*\{.*?\]:\s*\{(.*?)\}", text, re.S)
+    if not m:
+        return {}
+    opts = {}
+    for k, v in re.findall(r"^\s*([a-z_]+)\s*:\s*(.+?)\s*,?\s*$", m.group(1), re.M):
+        if k not in _GRAPH_OWN:
+            opts[k] = v.strip().strip('"\'')
+    return opts
+
+
 def human_size(n: float) -> str:
     for unit in ("o", "Ko", "Mo", "Go"):
         if n < 1024 or unit == "Go":
@@ -548,12 +572,35 @@ class Backend(QObject):
         return self.enable(name)
 
     def set_device(self, name: str, device: str) -> tuple[bool, str]:
-        """Change le périphérique d'un modèle (réécrit graph.pbtxt via --configure)."""
+        """Change le périphérique d'un modèle (réécrit graph.pbtxt via --configure).
+
+        ⚠️ --task EST OBLIGATOIRE : OVMS 2026.5 ignore --target_device sans lui (mesuré :
+        le graphe réécrit n'avait plus de ligne device, donc CPU par défaut). Et --configure
+        repart des valeurs par défaut : les réglages du graphe actuel (parseurs, lots…) sont
+        repassés en options, sauf plugin_config, propre à un périphérique, gardé seulement
+        si le périphérique ne change pas.
+        """
         if not self.supports("--configure"):
             return False, ("Cette version d'ovms ne propose pas --configure : "
                            "retéléchargez le modèle avec le périphérique voulu.")
-        ok, out = self._run(["--configure", "--model_path", str(self.settings.repo / name),
-                             "--target_device", device])
+        path = self.settings.repo / name
+        task = guess_task(path)
+        args = ["--configure", "--model_path", str(path), "--task", task,
+                "--target_device", device]
+        for key, value in graph_options(path).items():
+            if self.supports("--" + key):
+                args += ["--" + key, value]
+        note = ""
+        plugin = re.search(r"plugin_config:\s*'([^']*)'",
+                           (path / "graph.pbtxt").read_text(encoding="utf-8", errors="replace")
+                           if (path / "graph.pbtxt").is_file() else "")
+        if plugin and plugin.group(1) not in ("", "{}"):
+            if graph_device(path).split(".")[0] == device:
+                args += ["--plugin_config", plugin.group(1)]
+            else:
+                note = "\nplugin_config retiré (propre à l'ancien périphérique) : " + plugin.group(1)
+        ok, out = self._run(args)
+        out += note
         if ok and self.state in (RUNNING, EXTERNAL):
             self.nam.post(self.request("/v1/config/reload", 60000), b"")
         self.models_changed.emit()

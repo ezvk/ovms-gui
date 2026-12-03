@@ -8,7 +8,7 @@ a = sys.argv[1:]
 def opt(name, default=None):
     return a[a.index(name) + 1] if name in a else default
 
-HELP = "--rest_port --config_path --idle_unload_timeout_seconds --configure --pull --add_to_config"
+HELP = "--rest_port --config_path --idle_unload_timeout_seconds --configure --pull --add_to_config --task --target_device --tool_parser --plugin_config"
 if "--help" in a: print(HELP); sys.exit(0)
 if "--version" in a: print("OpenVINO Model Server FAKE 2026.5"); sys.exit(0)
 
@@ -30,8 +30,11 @@ if "--configure" in a:
     if "--model_name" in a: print("error parsing options - --model_name cannot be used with --configure"); sys.exit(1)
     if "--bad_option" in a: print("error: unknown option --bad_option"); sys.exit(1)
     g = Path(opt("--model_path")) / "graph.pbtxt"
-    g.write_text('node { calculator: "%s"\n device: "%s" }'
-                 % (CALC.get(opt("--task"), "HttpLLMCalculator"), opt("--target_device", "")))
+    # Comme OVMS 2026.5 : sans --task, --target_device est ignoré (plus de ligne device).
+    dev = opt("--target_device", "") if "--task" in a else ""
+    extra = '\n tool_parser: "%s",' % opt("--tool_parser") if opt("--tool_parser") else ""
+    g.write_text('node { calculator: "%s"\n node_options: { [x.y]: {\n device: "%s",%s\n } } }'
+                 % (CALC.get(opt("--task"), "HttpLLMCalculator"), dev, extra))
     sys.exit(0)
 if "--add_to_config" in a or "--remove_from_config" in a:
     cfg = opt("--config_path"); c = load(cfg); name = opt("--model_name")

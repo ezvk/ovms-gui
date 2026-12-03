@@ -64,6 +64,14 @@ w.models.refresh(); assert w.models.table.item(0, 4).text() == "Servi"
 # device, désactivation, suppression
 ok, out = be.set_device("OpenVINO/Qwen3-test-ov", "GPU"); assert ok, out
 assert be.local_models()[0].device == "GPU"
+# Le changement de périphérique garde les réglages du graphe (parseurs…) et s'applique
+# vraiment : OVMS 2026.5 ignore --target_device sans --task.
+g = be.settings.repo / "OpenVINO/Qwen3-test-ov" / "graph.pbtxt"
+g.write_text('node { calculator: "HttpLLMCalculator"\n node_options: { [x.y]: {\n'
+             ' device: "GPU",\n tool_parser: "hermes3",\n } } }')
+ok, out = be.set_device("OpenVINO/Qwen3-test-ov", "CPU"); assert ok, out
+assert be.local_models()[0].device == "CPU", g.read_text()
+assert B.graph_options(g.parent) == {"tool_parser": "hermes3"}, g.read_text()
 ok, _ = be.disable("OpenVINO/Qwen3-test-ov"); assert ok and not be.local_models()[0].enabled
 assert w.chat.model_box.count() == 0
 ok, out = be.delete("OpenVINO/Qwen3-test-ov"); assert ok, out
