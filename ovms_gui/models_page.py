@@ -16,8 +16,101 @@ from PySide6.QtWidgets import (QAbstractItemView, QButtonGroup, QComboBox, QDial
                                QTableWidget, QTableWidgetItem, QTabWidget, QToolButton,
                                QVBoxLayout, QWidget)
 
+from . import gguf_convert
 from .backend import (DEVICES, PULL_CANCELLED, PULL_OK, RUNNING, TASK_LABELS, Backend,
                       find_model_dirs, graph_device, guess_task, human_size)
+
+class ConvertDialog(QDialog):
+    """Conversion durable d'un GGUF en modèle OpenVINO (voir gguf_convert.py)."""
+
+    def __init__(self, backend: Backend, gguf: Path, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("Convertir un GGUF en modèle OpenVINO")
+        self.resize(760, 460)
+        self.backend, self.gguf = backend, gguf
+        self.conv = gguf_convert.GgufConverter(backend)
+        try:
+            size = human_size(gguf.stat().st_size)
+        except OSError:
+            size = "?"
+        head = QLabel(f"<b>{gguf.name}</b> · {size}<br>{gguf.parent}")
+        head.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        stem = gguf.stem.replace(" ", "-")
+        self.name = QLineEdit(f"gguf/{stem}-ov")
+        self.reader = QComboBox()
+        for label, value in gguf_convert.READERS:
+            self.reader.addItem(label, value)
+        self.device = device_combo(backend.settings["default_device"])
+        warn = gguf_convert.memory_warning(gguf)
+        note = QLabel("Conversion faite une fois, sur CPU, par l'OpenVINO GenAI du moteur en service "
+                      "(propriété enable_save_ov_model) : le modèle obtenu se charge ensuite sans "
+                      "reconversion. Le GGUF d'origine n'est pas modifié. Préversion côté GenAI pour le "
+                      "lecteur FRONTEND : vérifiez les réponses du modèle converti."
+                      + (f"<br><br>⚠ {warn}" if warn else ""))
+        note.setWordWrap(True)
+        note.setObjectName("meta")
+        self.log = QPlainTextEdit(readOnly=True)
+        self.log.setMaximumBlockCount(2000)
+        self.bar = QProgressBar()
+        self.bar.setRange(0, 0)
+        self.bar.hide()
+        self.start_btn = QPushButton("Convertir")
+        self.start_btn.setDefault(True)
+        self.start_btn.clicked.connect(self.start)
+        self.close_btn = QPushButton("Fermer")
+        self.close_btn.clicked.connect(self.close_or_cancel)
+        form = QHBoxLayout()
+        form.addWidget(QLabel("Nom"))
+        form.addWidget(self.name, 2)
+        form.addWidget(QLabel("Lecteur"))
+        form.addWidget(self.reader, 2)
+        form.addWidget(QLabel("Servi sur"))
+        form.addWidget(self.device)
+        foot = QHBoxLayout()
+        foot.addWidget(self.bar, 1)
+        foot.addStretch(0)
+        foot.addWidget(self.start_btn)
+        foot.addWidget(self.close_btn)
+        lay = QVBoxLayout(self)
+        lay.addWidget(head)
+        lay.addLayout(form)
+        lay.addWidget(note)
+        lay.addWidget(self.log, 1)
+        lay.addLayout(foot)
+        self.conv.log.connect(self.log.appendPlainText)
+        self.conv.finished.connect(self._finished)
+
+    def start(self) -> None:
+        self.start_btn.setEnabled(False)
+        for w in (self.name, self.reader, self.device):
+            w.setEnabled(False)
+        self.bar.show()
+        self.close_btn.setText("Annuler")
+        self.conv.convert(self.gguf, self.name.text().strip(), self.reader.currentData(),
+                          self.device.currentData())
+
+    def _finished(self, ok: bool, message: str) -> None:
+        self.bar.hide()
+        self.log.appendPlainText(message)
+        self.close_btn.setText("Fermer")
+        if not ok:
+            self.start_btn.setEnabled(True)
+            for w in (self.name, self.reader, self.device):
+                w.setEnabled(True)
+
+    def close_or_cancel(self) -> None:
+        if self.conv.running():
+            self.conv.cancel()
+        else:
+            self.accept()
+
+    def reject(self) -> None:                       # Échap / fermeture : jamais de conversion orpheline
+        if self.conv.running():
+            if QMessageBox.question(self, self.windowTitle(), "Annuler la conversion en cours ?") != QMessageBox.Yes:
+                return
+            self.conv.cancel()
+        super().reject()
+
 
 IMPORT_TASKS = ["text_generation", "embeddings", "rerank", "speech2text", "text2speech",
                 "image_generation"]
@@ -212,6 +305,10 @@ class InstalledTab(QWidget):
         actions.addStretch(1)
         actions.addWidget(self.delete_btn)
         actions.addWidget(self.import_btn)
+        self.convert_btn = QPushButton("Convertir un GGUF…")
+        self.convert_btn.setToolTip("Convertir une fois pour toutes un fichier .gguf en modèle OpenVINO")
+        self.convert_btn.clicked.connect(self.convert_clicked)
+        actions.addWidget(self.convert_btn)
         lay = QVBoxLayout(self)
         lay.addWidget(self.table, 1)
         lay.addLayout(actions)
@@ -279,6 +376,12 @@ class InstalledTab(QWidget):
         if QMessageBox.question(self, "Retirer le modèle", question) == QMessageBox.Yes:
             ok, out = self.backend.delete(m.name)
             self._report(ok, out, "Suppression du modèle")
+
+    def convert_clicked(self) -> None:
+        path, _ = QFileDialog.getOpenFileName(self, "Fichier GGUF à convertir",
+                                              str(self.backend.settings.repo), "GGUF (*.gguf)")
+        if path:
+            ConvertDialog(self.backend, Path(path), self).exec()
 
     def import_clicked(self) -> None:
         start = "/var/lib/ovmodels" if Path("/var/lib/ovmodels").is_dir() else str(Path.home())

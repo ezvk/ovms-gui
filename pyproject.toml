@@ -7,7 +7,7 @@ name = "ovms-gui"
 version = "0.1.0"
 description = "Interface de bureau façon Ollama (tray, modèles, chat) pour OpenVINO Model Server"
 requires-python = ">=3.10"
-dependencies = ["PySide6-Essentials>=6.6"]
+dependencies = ["PySide6-Essentials>=6.6", "numpy"]  # numpy : pour l openvino d OVMS (conversion GGUF)
 
 [project.gui-scripts]
 ovms-gui = "ovms_gui.app:main"

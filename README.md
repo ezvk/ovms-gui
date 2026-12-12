@@ -71,7 +71,17 @@ contrôle ne mesure pas la vitesse. Chaque moteur a son propre cache de compilat
 Sans `/etc/ovms-gui/engine.nix`, l'installation est désactivée et la page dit pourquoi. Les
 pilotes GPU/NPU et le chargeur level-zero restent ceux du système : l'interface n'y touche pas.
 
-### Tray sous Hyprland / Sway
+### Convertir un GGUF une fois pour toutes
+
+OVMS sert un GGUF en le reconvertissant à chaque chargement. « Convertir un GGUF… » (Modèles →
+Installés) le convertit une seule fois en modèle OpenVINO, avec l OpenVINO GenAI du moteur en
+service (propriété `enable_save_ov_model`, la même version que le serveur), sur CPU, dans
+`~/.local/share/ovms-gui/converted/<nom>`, puis l importe. Lecteur automatique : LEGACY (llama,
+qwen2, qwen3), puis FRONTEND si GenAI le suggère. Le GGUF d origine n est pas modifié.
+La conversion demande beaucoup de mémoire (GGUF de 18 Go : 28 Go de RAM + 18 Go de swap
+mesurés) : la fenêtre prévient si la machine en manque. Demande numpy (dépendance d ovms-gui).
+
+
 
 L'icône utilise le protocole StatusNotifierItem : il faut un hôte, par exemple le module `tray`
 de waybar. Sans hôte, la fenêtre reste accessible en relançant `ovms-gui` (instance unique).

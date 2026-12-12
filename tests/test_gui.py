@@ -282,6 +282,48 @@ wait(lambda: trial, ms=20000, what="trial"); assert trial[0] == ({"OpenVINO/Llm-
 E.remove(eng[0].id); assert E.installed() == []
 srv.shutdown()
 
+# -------------------------------------------- conversion durable d'un GGUF
+from ovms_gui import gguf_convert as G
+assert G.engine_python(str(fakebin / "ovms")) is None            # moteur sans openvino_genai
+fe = tmp / "fake-engine"; (fe / "bin").mkdir(parents=True); (fe / "lib").mkdir()
+(fe / "bin" / "ovms").write_text(f"#!/bin/sh\nexec {HERE / 'fake_ovms.py'} \"$@\"\n"); os.chmod(fe / "bin" / "ovms", 0o755)
+(fe / "lib" / "python").symlink_to(HERE / "fake_engine_python")
+s["engine"], s["ovms_bin"] = "custom", str(fe / "bin" / "ovms")
+assert G.engine_python(be.ovms) == fe / "lib" / "python"
+src = tmp / "ggufs"; src.mkdir()
+for n in ("petit.Q4_0.gguf", "frontend-only.Q4_0.gguf", "casse.gguf"):
+    (src / n).write_bytes(b"GGUF")
+
+def convert(path, name, reader=""):
+    res = []; c = G.GgufConverter(be); logs = []
+    c.log.connect(logs.append); c.finished.connect(lambda ok, m: res.append((ok, m)))
+    c.convert(path, name, reader); wait(lambda: res, ms=30000, what="conversion " + name)
+    return res[0], logs
+
+(ok, msg), _ = convert(src / "petit.Q4_0.gguf", "gguf/petit-ov")
+assert ok, msg
+out = G.CONVERTED_DIR / "gguf/petit-ov"
+assert sorted(f.name for f in out.iterdir()) == sorted(G.OUTPUTS)          # le lien GGUF est retiré
+assert (src / "petit.Q4_0.gguf").read_bytes() == b"GGUF"                   # l'original intact
+assert "gguf/petit-ov" in be.enabled_names() and (be.settings.repo / "gguf/petit-ov/graph.pbtxt").is_file()
+assert (out / "openvino_model.xml").read_text() == "LEGACY"
+# lecteur automatique : LEGACY refusé avec la suggestion de GenAI → FRONTEND
+(ok, msg), logs = convert(src / "frontend-only.Q4_0.gguf", "gguf/fo-ov")
+assert ok and "FRONTEND" in msg and any("essai avec FRONTEND" in l for l in logs), (msg, logs)
+# lecteur imposé : pas de repli
+(ok, msg), _ = convert(src / "frontend-only.Q4_0.gguf", "gguf/fo2-ov", "LEGACY")
+assert not ok and not (G.CONVERTED_DIR / "gguf/fo2-ov").exists(), msg
+(ok, msg), _ = convert(src / "casse.gguf", "gguf/casse-ov")
+assert not ok and not (G.CONVERTED_DIR / "gguf/casse-ov").exists(), msg
+(ok, msg), _ = convert(src / "petit.Q4_0.gguf", "gguf/petit-ov")             # nom déjà pris
+assert not ok and "existe déjà" in msg
+(ok, msg), _ = convert(src / "petit.Q4_0.gguf", "../x")
+assert not ok and "invalide" in msg
+assert G.memory_warning(src / "petit.Q4_0.gguf") == ""
+for n in ("gguf/petit-ov", "gguf/fo-ov"):
+    assert be.delete(n)[0]
+s["engine"], s["ovms_bin"] = "system", ""
+
 # -------------------------------------------- barre système (offscreen n'en a pas)
 tray = Tray(be, w); tray.on_state(B.ERROR); assert "Erreur" in tray.status_action.text()
 tray.fill_models(); assert [a.text() for a in tray.models_menu.actions()] == ["OpenVINO/Llm-int4-ov"]
