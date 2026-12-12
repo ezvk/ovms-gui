@@ -294,6 +294,16 @@ wait(lambda: trial, ms=20000, what="trial"); assert trial[0] == ({"OpenVINO/Llm-
 E.remove(eng[0].id); assert E.installed() == []
 srv.shutdown()
 
+# -------------------------------------------- copier un message de la discussion (erreur comprise)
+from ovms_gui.chat import Bubble
+bub = Bubble("assistant"); bub.set_text("**Bonjour**", "je pense"); bub.set_meta("Erreur : boum")
+bub.show(); app.processEvents()
+from PySide6.QtCore import Qt as _Qt
+assert bub.meta.textInteractionFlags() & _Qt.TextSelectableByMouse
+bub.copy_all()
+assert app.clipboard().text() == "Réflexion : je pense\n\n**Bonjour**\n\nErreur : boum", app.clipboard().text()
+bub.hide()
+
 # -------------------------------------------- GGUF servi directement : périphérique et lecteur
 gd = be.settings.repo / "unsloth/Ink-GGUF"; gd.mkdir(parents=True)
 (gd / "Ink.gguf").write_bytes(b"GGUF")

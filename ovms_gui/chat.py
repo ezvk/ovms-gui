@@ -8,7 +8,7 @@ import time
 from PySide6.QtCore import QEvent, Qt, QTimer
 from PySide6.QtGui import QKeySequence, QShortcut
 from PySide6.QtNetwork import QNetworkReply, QNetworkRequest
-from PySide6.QtWidgets import (QComboBox, QFrame, QHBoxLayout, QLabel, QPushButton, QScrollArea,
+from PySide6.QtWidgets import (QApplication, QComboBox, QMenu, QToolButton, QFrame, QHBoxLayout, QLabel, QPushButton, QScrollArea,
                                QSizePolicy, QTextEdit, QVBoxLayout, QWidget)
 
 from .backend import ERROR, EXTERNAL, RUNNING, STARTING, STOPPED, Backend
@@ -28,23 +28,55 @@ class Bubble(QFrame):
         self.body = QLabel()
         self.meta = QLabel()
         self.meta.setObjectName("meta")
-        for lab in (self.think, self.body):
+        for lab in (self.think, self.body, self.meta):     # meta porte aussi les erreurs
             lab.setWordWrap(True)
-            lab.setTextInteractionFlags(Qt.TextSelectableByMouse | Qt.LinksAccessibleByMouse)
+            lab.setTextInteractionFlags(Qt.TextSelectableByMouse | Qt.TextSelectableByKeyboard
+                                        | Qt.LinksAccessibleByMouse)
             lab.setOpenExternalLinks(True)
+            lab.setContextMenuPolicy(Qt.CustomContextMenu)
+            lab.customContextMenuRequested.connect(lambda pos, l=lab: self._menu(l, pos))
+        self.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.customContextMenuRequested.connect(lambda pos: self._menu(self, pos))
+        self.copy_btn = QToolButton(text="Copier")
+        self.copy_btn.setToolTip("Copier tout le message (erreur comprise)")
+        self.copy_btn.setAutoRaise(True)
+        self.copy_btn.clicked.connect(self.copy_all)
+        self.copy_btn.setVisible(role != "user")     # question : clic droit, pas de ligne en plus
         self.body.setTextFormat(Qt.PlainText if role == "user" else Qt.MarkdownText)
         self.think.setTextFormat(Qt.PlainText)
         self.think.hide()
         self.meta.hide()
         lay.addWidget(self.think)
         lay.addWidget(self.body)
-        lay.addWidget(self.meta)
+        foot = QHBoxLayout()
+        foot.addWidget(self.meta, 1)
+        foot.addWidget(self.copy_btn, 0, Qt.AlignRight | Qt.AlignBottom)
+        lay.addLayout(foot)
+        self._raw = ""
+
+    def full_text(self) -> str:
+        """Le message tel qu'il s'affiche : réflexion, réponse (texte d'origine), pied."""
+        parts = [self.think.text() if self.think.isVisible() else "", self._raw,
+                 self.meta.text() if self.meta.isVisible() else ""]
+        return "\n\n".join(p for p in parts if p)
+
+    def copy_all(self) -> None:
+        QApplication.clipboard().setText(self.full_text())
+
+    def _menu(self, widget: QWidget, pos) -> None:
+        menu = QMenu(self)
+        if isinstance(widget, QLabel) and widget.hasSelectedText():
+            menu.addAction("Copier la sélection",
+                           lambda: QApplication.clipboard().setText(widget.selectedText()))
+        menu.addAction("Copier le message", self.copy_all)
+        menu.exec(widget.mapToGlobal(pos))
 
     def set_text(self, text: str, reasoning: str = "", final: bool = True) -> None:
         # Texte brut pendant le flux (le Markdown est re-analysé en entier à chaque rendu),
         # Markdown une fois la réponse complète.
         if self.role != "user":
             self.body.setTextFormat(Qt.MarkdownText if final else Qt.PlainText)
+        self._raw = text
         self.body.setText(text)
         self.body.setVisible(bool(text))
         self.think.setVisible(bool(reasoning))
