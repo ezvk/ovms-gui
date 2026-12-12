@@ -8,9 +8,10 @@ le serveur en arrière-plan, plus une fenêtre pour gérer les modèles et discu
   ● en marche, ◈ serveur externe, ✖ erreur), démarrer/arrêter, activer ou désactiver un modèle,
   copier l'URL de l'API, alerte si OVMS ne voit pas le GPU ou le NPU de la machine. Fermer la
   fenêtre laisse l'application dans le tray ; « Quitter » arrête aussi le serveur.
-- **Fenêtre** : une barre latérale (Discussion, Modèles, Moteur, Journal, Réglages ; Ctrl+1 à 5)
+- **Fenêtre** : une barre latérale (Discussion, Modèles, Moteur, Moniteur, Journal, Réglages ;
+  Ctrl+1 à 6)
   dont le pied montre toujours l'état du serveur, les périphériques vus et le bouton Démarrer.
-- **Modèles** : onglet « Installés » (activation, périphérique, retrait) et onglet « Catalogue
+- **Modèles** : onglet « Installés » (activation, périphérique, retrait, conversions) et onglet « Catalogue
   Hugging Face » (format OpenVINO ou GGUF ; aucune requête réseau tant qu'il n'est pas ouvert),
   téléchargement avec reprise (`ovms --pull`), progression, temps restant et annulation visibles
   depuis les deux onglets.
@@ -25,6 +26,10 @@ le serveur en arrière-plan, plus une fenêtre pour gérer les modèles et discu
 - **Moteur** : moteur en service et périphériques qu'il voit, moteurs installés côte à côte,
   versions disponibles (releases et weekly d'OVMS), installation, essai des modèles, retour au
   moteur précédent ou à celui du système en un clic. Voir plus bas.
+- **Moniteur** : processeur, mémoire, GPU Intel (xe), NPU et processus OVMS en tuiles avec
+  historique, puis, modèle par modèle, les métriques d'OVMS (`/metrics`) : jetons par seconde,
+  jetons générés et lus, TTFT et TPOT moyens, cache KV, requêtes en cours. Rafraîchi chaque
+  seconde quand la page est visible, toutes les 5 s sinon. Rien ne demande de privilège.
 - **Réglages** : par groupes (réseau, modèles, Hugging Face, discussion, session, avancé). Un
   réglage qui touche au serveur propose « Redémarrer le serveur » au lieu de le couper d'office.
 
@@ -35,8 +40,10 @@ sh install.sh        # crée .venv, le lanceur ~/.local/bin/ovms-gui et l'entré
 ovms-gui             # ou : ovms-gui --hidden  (directement dans le tray)
 ```
 
-Seule dépendance Python : PySide6 (Qt 6). Sous NixOS, sans `install.sh` :
-`nix-shell -p "python3.withPackages (ps: [ ps.pyside6 ])" --run "python -m ovms_gui"`.
+Dépendances Python : PySide6 (Qt 6) ; numpy, transformers et tokenizers pour les conversions
+(GGUF, tokeniseur), qui passent par l'OpenVINO embarqué dans le moteur. Sous NixOS, sans
+`install.sh` :
+`nix-shell -p "python3.withPackages (ps: [ ps.pyside6 ps.numpy ps.transformers ps.tokenizers ])" --run "python -m ovms_gui"`.
 
 ### Le moteur (OVMS lui-même)
 
@@ -79,9 +86,22 @@ service (propriété `enable_save_ov_model`, la même version que le serveur), s
 `~/.local/share/ovms-gui/converted/<nom>`, puis l importe. Lecteur automatique : LEGACY (llama,
 qwen2, qwen3), puis FRONTEND si GenAI le suggère. Le GGUF d origine n est pas modifié.
 La conversion demande beaucoup de mémoire (GGUF de 18 Go : 28 Go de RAM + 18 Go de swap
-mesurés) : la fenêtre prévient si la machine en manque. Demande numpy (dépendance d ovms-gui).
+mesurés) : la fenêtre prévient si la machine en manque.
 
+### Convertir le tokeniseur d'un modèle
 
+OVMS ne sert un modèle de texte qu'avec `openvino_tokenizer.xml` et `openvino_detokenizer.xml`.
+Certains dépôts OpenVINO du Hub ne les ont pas, mais ont le `tokenizer.json` d'origine : le
+catalogue le signale avant le téléchargement, et l'onglet Installés marque le modèle
+« ⚠ tokeniseur à convertir ». « Convertir le tokeniseur… » lance alors l'outil
+`convert_tokenizer` du moteur en service (même version que le serveur), sur CPU, dans un dossier
+temporaire, puis **vérifie avant d'installer** : sur sept phrases témoins (français, anglais,
+code, emoji, CJK, espaces, nombres), les jetons d'OpenVINO doivent être ceux du tokeniseur
+Hugging Face et le détokeniseur doit rendre le même texte. Au moindre écart, rien n'est
+installé. Le code distant des tokeniseurs n'est jamais exécuté (`trust_remote_code` refusé).
+Après la conversion, redémarrez le serveur (ou désactivez puis réactivez le modèle).
+
+### Icône de notification
 
 L'icône utilise le protocole StatusNotifierItem : il faut un hôte, par exemple le module `tray`
 de waybar. Sans hôte, la fenêtre reste accessible en relançant `ovms-gui` (instance unique).
@@ -127,7 +147,8 @@ ovms-gui --status         # stopped | starting | running | external | error
 ## Tests
 
 `python tests/test_gui.py` déroule tout le parcours (téléchargement, discussion, import, réglages,
-plantage, installation et essai d'un moteur, témoin des périphériques) contre un faux `ovms`
+plantage, installation et essai d'un moteur, témoin des périphériques, conversions GGUF et
+tokeniseur, moniteur) contre un faux `ovms`
 (`tests/fake_ovms.py`) et un faux `nix-build` (`tests/fake_nix_build.py`), sans OpenVINO, sans
 réseau pour les moteurs, sans affichage.
 
@@ -138,3 +159,13 @@ réseau pour les moteurs, sans affichage.
   ou audio se téléchargent et se servent, mais ne s'utilisent que par l'API.
 - Le déchargement après inactivité demande un OVMS récent ; l'option est ignorée sinon.
 - L'installation de moteurs suppose NixOS et la recette exportée par le système.
+
+## Contributeurs
+
+- **ezvk** : idée, décisions, essais sur le vrai matériel (utu : Panther Lake, GPU Xe3, NPU).
+- **Claude** (Anthropic, Claude Code) : code et tests.
+- **Qwen** (Qwen4-35B-A3B, servi en local sur ishtar) : relecture, siège « Pragmatist » du conseil
+  de revue.
+- **Neon** (Gemini 4 Neon, Google) : relecture, siège « Researcher » du conseil de revue.
+
+Les revues du conseil et la vérification de chaque objection sont dans [`docs/`](docs/).
