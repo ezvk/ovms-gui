@@ -381,6 +381,10 @@ assert be.delete("unsloth/Sous-GGUF")[0]
 
 # -------------------------------------------- conversion durable d'un GGUF
 from ovms_gui import gguf_convert as G
+# Témoin du sys.path transmis : un module visible seulement par le sys.path de ce processus,
+# comme numpy sous le lanceur NixOS (site.addsitedir). Les faux scripts l'importent.
+extra = tmp / "chemin-parent"; extra.mkdir(); (extra / "temoin_chemin.py").write_text("")
+sys.path.append(str(extra))
 assert G.engine_python(str(fakebin / "ovms")) is None            # moteur sans openvino_genai
 fe = tmp / "fake-engine"; (fe / "bin").mkdir(parents=True); (fe / "lib").mkdir()
 (fe / "bin" / "ovms").write_text(f"#!/bin/sh\nexec {HERE / 'fake_ovms.py'} \"$@\"\n"); os.chmod(fe / "bin" / "ovms", 0o755)
@@ -425,7 +429,8 @@ from ovms_gui import tokenizer_convert as TK
 from ovms_gui.models_page import TokenizerDialog
 # Faux convert_tokenizer : écrit les 4 fichiers ; « ecart » = vérification ratée (code 3),
 # « casse » = échec ; « lent » attend (annulation).
-FAKE_TOK = r"""
+FAKE_TOK = TK.PRELUDE + r"""
+import temoin_chemin
 import sys, time
 from pathlib import Path
 src, out = Path(sys.argv[2]), Path(sys.argv[3])

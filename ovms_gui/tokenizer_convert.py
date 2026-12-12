@@ -26,7 +26,7 @@ from pathlib import Path
 from PySide6.QtCore import QObject, QProcess, QProcessEnvironment, Signal
 
 from .backend import Backend, attach_lines
-from .gguf_convert import engine_python
+from .gguf_convert import PRELUDE, child_env, engine_python
 
 OUTPUTS = ("openvino_tokenizer.xml", "openvino_tokenizer.bin",
            "openvino_detokenizer.xml", "openvino_detokenizer.bin")
@@ -36,9 +36,7 @@ WORK = ".tokeniseur-en-cours"
 DEPS = ("numpy", "transformers", "tokenizers")
 
 # Exécuté par l'interpréteur d'ovms-gui, isolé (-I) : Python du moteur, modèle, sortie.
-SCRIPT = r"""
-import sys
-sys.path.insert(0, sys.argv[1])
+SCRIPT = PRELUDE + r"""
 src, out = sys.argv[2], sys.argv[3]
 from openvino_tokenizers.cli_tools.convert_tokenizer import convert_hf_tokenizer
 import openvino_tokenizers
@@ -134,7 +132,7 @@ class TokenizerConverter(QObject):
         env = QProcessEnvironment.systemEnvironment()
         env.insert("OPENVINO_LOG_LEVEL", env.value("OPENVINO_LOG_LEVEL", "3"))
         env.insert("HF_HUB_OFFLINE", "1")                  # tout est sur le disque
-        proc.setProcessEnvironment(env)
+        proc.setProcessEnvironment(child_env(env))
         # transformers peut demander « run the custom code? [y/N] » : entrée fermée = non,
         # jamais de blocage ni de code distant (vu avec le tokeniseur de lfm3-vl).
         proc.setStandardInputFile(QProcess.nullDevice())

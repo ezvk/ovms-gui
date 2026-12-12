@@ -5,6 +5,8 @@ message de GenAI qui suggère FRONTEND ; « casse » échoue toujours.
 """
 from pathlib import Path
 
+import temoin_chemin  # noqa: F401  (témoin : sys.path d'ovms-gui transmis, voir child_env)
+
 
 def get_version():
     return "FAKE-2026.5"

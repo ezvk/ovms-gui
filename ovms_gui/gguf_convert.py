@@ -31,16 +31,36 @@ READERS = [("Automatique (LEGACY, puis FRONTEND si refusé)", ""),
 OUTPUTS = ("openvino_model.xml", "openvino_model.bin", "openvino_tokenizer.xml",
            "openvino_detokenizer.xml")
 
+# Variable qui porte le sys.path d'ovms-gui jusqu'au processus enfant (voir child_env).
+SYSPATH_ENV = "OVMS_GUI_SYSPATH"
+# Début commun des scripts enfants : le Python du moteur en tête, puis les chemins d'ovms-gui.
+PRELUDE = (
+    "import os, sys\n"
+    "sys.path.insert(0, sys.argv[1])\n"
+    "sys.path += [p for p in os.environ.get('" + SYSPATH_ENV + "', '').split(os.pathsep)\n"
+    "             if p and p not in sys.path]\n"
+)
+
 # Exécuté par l'interpréteur d'ovms-gui, isolé (-I) : chemin du Python du moteur, GGUF, lecteur.
-SCRIPT = r"""
-import sys
-sys.path.insert(0, sys.argv[1])
+SCRIPT = PRELUDE + r"""
 import openvino_genai as genai
 print("GenAI", genai.get_version(), "| lecteur", sys.argv[3], flush=True)
 props = {"enable_save_ov_model": True, "GGUF_READER": sys.argv[3]}
 genai.LLMPipeline(sys.argv[2], "CPU", **props)
 print("Conversion terminée.", flush=True)
 """
+
+
+def child_env(env: QProcessEnvironment) -> QProcessEnvironment:
+    """Transmet notre sys.path au processus enfant.
+
+    Sous NixOS, le lanceur d'ovms-gui ajoute ses bibliothèques (numpy, transformers…) par
+    site.addsitedir, dans le processus seulement : sys.executable relancé en -I ne les voit
+    pas (« No module named 'numpy' », vu sur utu le 2026-12-12). -I ignore PYTHONPATH,
+    d'où une variable à nous, relue par PRELUDE.
+    """
+    env.insert(SYSPATH_ENV, os.pathsep.join(p for p in sys.path if p))
+    return env
 
 
 def engine_python(ovms: str) -> Path | None:
@@ -147,7 +167,7 @@ class GgufConverter(QObject):
         proc.setProcessChannelMode(QProcess.MergedChannels)
         env = QProcessEnvironment.systemEnvironment()
         env.insert("OPENVINO_LOG_LEVEL", env.value("OPENVINO_LOG_LEVEL", "3"))
-        proc.setProcessEnvironment(env)
+        proc.setProcessEnvironment(child_env(env))
 
         def line(text: str) -> None:
             if "GGUF_READER" in text and "FRONTEND" in text and reader == "LEGACY":
