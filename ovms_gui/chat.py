@@ -6,11 +6,12 @@ import json
 import time
 
 from PySide6.QtCore import QEvent, Qt, QTimer
+from PySide6.QtGui import QKeySequence, QShortcut
 from PySide6.QtNetwork import QNetworkReply, QNetworkRequest
 from PySide6.QtWidgets import (QComboBox, QFrame, QHBoxLayout, QLabel, QPushButton, QScrollArea,
                                QSizePolicy, QTextEdit, QVBoxLayout, QWidget)
 
-from .backend import ERROR, EXTERNAL, RUNNING, Backend
+from .backend import ERROR, EXTERNAL, RUNNING, STARTING, STOPPED, Backend
 
 
 class Bubble(QFrame):
@@ -39,8 +40,13 @@ class Bubble(QFrame):
         lay.addWidget(self.body)
         lay.addWidget(self.meta)
 
-    def set_text(self, text: str, reasoning: str = "") -> None:
+    def set_text(self, text: str, reasoning: str = "", final: bool = True) -> None:
+        # Texte brut pendant le flux (le Markdown est re-analysé en entier à chaque rendu),
+        # Markdown une fois la réponse complète.
+        if self.role != "user":
+            self.body.setTextFormat(Qt.MarkdownText if final else Qt.PlainText)
         self.body.setText(text)
+        self.body.setVisible(bool(text))
         self.think.setVisible(bool(reasoning))
         if reasoning:
             self.think.setText("Réflexion : " + reasoning.strip())
@@ -62,13 +68,18 @@ class ChatPage(QWidget):
         self._reasoning = ""
         self._usage: dict | None = None
         self._t0 = 0.0
+        self._t_first = 0.0
+        self._model = ""
         self._waiting_server = False
         self._dirty = False
 
         top = QHBoxLayout()
         self.model_box = QComboBox()
         self.model_box.setMinimumWidth(320)
+        self.model_box.setAccessibleName("Modèle de la discussion")
         self.new_btn = QPushButton("Nouvelle discussion")
+        self.new_btn.setShortcut(QKeySequence("Ctrl+N"))
+        self.new_btn.setToolTip("Nouvelle discussion (Ctrl+N)")
         self.new_btn.clicked.connect(self.clear)
         top.addWidget(QLabel("Modèle :"))
         top.addWidget(self.model_box, 1)
@@ -95,7 +106,9 @@ class ChatPage(QWidget):
 
         bottom = QHBoxLayout()
         self.input = QTextEdit()
-        self.input.setPlaceholderText("Écrire un message…  (Entrée : envoyer, Maj+Entrée : nouvelle ligne)")
+        self.input.setPlaceholderText("Écrire un message…  (Entrée : envoyer · Maj+Entrée : nouvelle ligne"
+                                      " · Échap : arrêter)")
+        self.input.setAccessibleName("Message")
         self.input.setFixedHeight(76)
         self.input.setAcceptRichText(False)
         self.input.installEventFilter(self)
@@ -103,6 +116,7 @@ class ChatPage(QWidget):
         self.send_btn.setDefault(True)
         self.send_btn.setFixedHeight(76)
         self.send_btn.clicked.connect(self.on_send_clicked)
+        QShortcut(QKeySequence(Qt.Key_Escape), self, self.stop)
         bottom.addWidget(self.input, 1)
         bottom.addWidget(self.send_btn)
 
@@ -129,7 +143,7 @@ class ChatPage(QWidget):
             self.model_box.setCurrentText(current)
         self.model_box.blockSignals(False)
         self.hint.setText("Posez une question pour commencer." if names else
-                          "Aucun modèle de texte activé.\nTéléchargez-en un dans l'onglet « Modèles ».")
+                          "Aucun modèle de texte activé.\nTéléchargez-en un dans la page « Modèles ».")
         self.hint.setVisible(not self.messages)
 
     # -------------------------------------------------------------------- saisie
@@ -174,6 +188,7 @@ class ChatPage(QWidget):
         if not text or not model:
             return
         self.input.clear()
+        self._model = model                  # figé au clic : la liste peut changer pendant l'attente
         self.messages.append({"role": "user", "content": text})
         self._add_bubble("user").set_text(text)
         self.bubble = self._add_bubble("assistant")
@@ -183,7 +198,8 @@ class ChatPage(QWidget):
         else:
             self._waiting_server = True
             self.bubble.set_text("*Démarrage du serveur…*")
-            self.backend.start()
+            if self.backend.state != STARTING:
+                self.backend.start()
 
     def _on_state(self, state: str) -> None:
         if not self._waiting_server:
@@ -191,9 +207,10 @@ class ChatPage(QWidget):
         if state in (RUNNING, EXTERNAL):
             self._waiting_server = False
             self._post()
-        elif state == ERROR:
+        elif state in (ERROR, STOPPED):
             self._waiting_server = False
-            self._finish(error="Le serveur n'a pas pu démarrer (voir l'onglet « Serveur »).")
+            self._finish(error="Le serveur a été arrêté." if state == STOPPED
+                         else "Le serveur n'a pas pu démarrer (voir la page « Journal »).")
 
     # ------------------------------------------------------------------ requête
     def _post(self) -> None:
@@ -201,13 +218,14 @@ class ChatPage(QWidget):
         system = self.backend.settings["system_prompt"].strip()
         if system:
             messages.insert(0, {"role": "system", "content": system})
-        body = {"model": self.model_box.currentText(), "messages": messages, "stream": True,
+        body = {"model": self._model, "messages": messages, "stream": True,
                 "stream_options": {"include_usage": True}}
         req = self.backend.request("/v3/chat/completions")
         req.setHeader(QNetworkRequest.ContentTypeHeader, "application/json")
         self._buf, self._text, self._reasoning, self._usage = b"", "", "", None
-        self._t0 = time.monotonic()
-        self.bubble.set_text("*…*")
+        self._t0, self._t_first = time.monotonic(), 0.0
+        self.bubble.set_text("*Chargement du modèle…*  (la première fois sur GPU ou NPU, il est compilé)",
+                             final=True)
         self.reply = self.backend.nam.post(req, json.dumps(body).encode("utf-8"))
         self.reply.readyRead.connect(self._on_data)
         self.reply.finished.connect(self._on_finished)
@@ -231,14 +249,17 @@ class ChatPage(QWidget):
                 self._usage = chunk["usage"]
             for choice in chunk.get("choices") or []:
                 delta = choice.get("delta") or {}
-                self._text += delta.get("content") or ""
-                self._reasoning += delta.get("reasoning_content") or ""
+                content, reasoning = delta.get("content") or "", delta.get("reasoning_content") or ""
+                if (content or reasoning) and not self._t_first:
+                    self._t_first = time.monotonic()
+                self._text += content
+                self._reasoning += reasoning
             self._dirty = True
 
     def _render(self) -> None:
         if self._dirty and self.bubble:
             self._dirty = False
-            self.bubble.set_text(self._text or "*…*", self._reasoning)
+            self.bubble.set_text(self._text or "…", self._reasoning, final=False)
 
     def _on_finished(self) -> None:
         reply, self.reply = self.reply, None
@@ -246,11 +267,12 @@ class ChatPage(QWidget):
             return
         error = ""
         if reply.error() == QNetworkReply.OperationCanceledError:
-            pass
+            error = "" if self._text else "Annulé."
         elif reply.error() != QNetworkReply.NoError:
             detail = (self._buf + bytes(reply.readAll())).decode("utf-8", "replace").strip()
             try:
-                detail = json.loads(detail).get("error", detail)
+                err = json.loads(detail).get("error", detail)
+                detail = err.get("message", str(err)) if isinstance(err, dict) else str(err)
             except (ValueError, AttributeError):
                 pass
             error = f"{reply.errorString()}" + (f"\n{detail}" if detail else "")
@@ -262,19 +284,23 @@ class ChatPage(QWidget):
         self.send_btn.setText("Envoyer")
         if self.bubble is None:
             return
+        # Les rôles doivent alterner (les gabarits stricts, Gemma par ex., refusent deux tours
+        # « user » de suite) : une réponse partielle est gardée, une question sans réponse retirée.
+        if self._text:
+            self.messages.append({"role": "assistant", "content": self._text})
+        elif self.messages and self.messages[-1]["role"] == "user":
+            self.messages.pop()              # la question peut être renvoyée
+        self.bubble.set_text(self._text or ("" if error else "*(réponse vide)*"), self._reasoning)
         if error:
-            self.bubble.set_text(self._text, self._reasoning)
             self.bubble.set_meta("Erreur : " + error)
-            if not self._text and self.messages and self.messages[-1]["role"] == "user":
-                self.messages.pop()          # la question n'a pas eu de réponse : on peut la renvoyer
         else:
-            self.bubble.set_text(self._text or "*(réponse vide)*", self._reasoning)
-            if self._text:
-                self.messages.append({"role": "assistant", "content": self._text})
-            dt = time.monotonic() - self._t0
             tokens = (self._usage or {}).get("completion_tokens")
-            if tokens and dt > 0:
-                self.bubble.set_meta(f"{tokens} tokens · {tokens / dt:.1f} tokens/s")
+            now = time.monotonic()
+            if tokens and self._t_first and now > self._t_first:
+                # débit mesuré depuis le premier jeton : le chargement ou la compilation n'y entre pas
+                self.bubble.set_meta(f"{tokens} jetons · {tokens / (now - self._t_first):.1f} jetons/s"
+                                     f" · premier jeton après {self._t_first - self._t0:.1f} s"
+                                     .replace(".", ","))
         self.bubble = None
 
     def stop(self) -> None:

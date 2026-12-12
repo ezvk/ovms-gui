@@ -1,4 +1,4 @@
-"""Onglet Modèles : modèles locaux + recherche et téléchargement depuis Hugging Face."""
+"""Page Modèles : modèles installés, et catalogue Hugging Face (recherche, téléchargement)."""
 
 from __future__ import annotations
 
@@ -9,16 +9,16 @@ from urllib.parse import quote, urlencode
 
 from PySide6.QtCore import Qt, QTimer, QUrl
 from PySide6.QtNetwork import QNetworkReply, QNetworkRequest
-from PySide6.QtWidgets import (QAbstractItemView, QCheckBox, QComboBox, QDialog,
-                               QDialogButtonBox, QFileDialog, QGroupBox, QHBoxLayout,
-                               QHeaderView, QLabel, QLineEdit, QListWidget, QListWidgetItem,
-                               QMessageBox, QPlainTextEdit, QProgressBar, QPushButton, QSplitter,
-                               QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget)
+from PySide6.QtWidgets import (QAbstractItemView, QButtonGroup, QComboBox, QDialog,
+                               QDialogButtonBox, QFileDialog, QHBoxLayout, QHeaderView, QLabel,
+                               QLineEdit, QListWidget, QListWidgetItem, QMessageBox,
+                               QPlainTextEdit, QProgressBar, QPushButton, QRadioButton,
+                               QTableWidget, QTableWidgetItem, QTabWidget, QToolButton,
+                               QVBoxLayout, QWidget)
 
-from .backend import (TASK_LABELS, Backend, find_model_dirs, graph_device, guess_task,
-                      human_size)
+from .backend import (DEVICES, PULL_CANCELLED, PULL_OK, RUNNING, TASK_LABELS, Backend,
+                      find_model_dirs, graph_device, guess_task, human_size)
 
-DEVICES = [("Auto", ""), ("CPU", "CPU"), ("GPU", "GPU"), ("NPU", "NPU")]
 IMPORT_TASKS = ["text_generation", "embeddings", "rerank", "speech2text", "text2speech",
                 "image_generation"]
 
@@ -30,10 +30,18 @@ def import_name(model_dir: Path, root: Path) -> str:
     return "/".join(p for p in parts if p)
 
 
+def device_combo(selected: str = "") -> QComboBox:
+    box = QComboBox()
+    for label, value in DEVICES:
+        box.addItem(label, value)
+    box.setCurrentIndex(max(0, box.findData(selected.split(".")[0] if selected else "")))
+    return box
+
+
 class ImportDialog(QDialog):
     """Choix des modèles à importer d'un dossier existant (liens, pas de copie)."""
 
-    COLS = ["", "Dossier", "Nom", "Type", "Périphérique", "Options --configure"]
+    COLS = ["Importer", "Dossier", "Nom", "Type", "Périphérique", "Options supplémentaires"]
 
     def __init__(self, root: Path, dirs: list[Path], installed: set[str], default_device: str,
                  parent: QWidget | None = None) -> None:
@@ -63,12 +71,7 @@ class ImportDialog(QDialog):
                 task.addItem(TASK_LABELS.get(t, t), t)
             task.setCurrentIndex(max(0, task.findData(guess_task(d))))
             self.table.setCellWidget(row, 3, task)
-            dev = QComboBox()
-            for label, value in DEVICES:
-                dev.addItem(label, value)
-            wanted = graph_device(d) or default_device
-            dev.setCurrentIndex(max(0, dev.findData(wanted.split(".")[0])))
-            self.table.setCellWidget(row, 4, dev)
+            self.table.setCellWidget(row, 4, device_combo(graph_device(d) or default_device))
             self.table.setItem(row, 5, QTableWidgetItem(""))
 
         note = QLabel("Les fichiers restent où ils sont : le dossier des modèles reçoit des liens "
@@ -98,15 +101,84 @@ class ImportDialog(QDialog):
         return out
 
 
-class ModelsPage(QWidget):
+class PullBanner(QWidget):
+    """Téléchargement en cours : visible depuis les deux onglets de la page."""
+
     def __init__(self, backend: Backend) -> None:
         super().__init__()
         self.backend = backend
-        self._search_reply: QNetworkReply | None = None
-        self._files_reply: QNetworkReply | None = None
-        self._models: dict = {}
+        self.title = QLabel()
+        self.bar = QProgressBar()
+        self.bar.setAccessibleName("Progression du téléchargement")
+        self.detail = QLabel()
+        self.cancel_btn = QPushButton("Annuler")
+        self.cancel_btn.clicked.connect(backend.cancel_pull)
+        self.log_btn = QToolButton(text="Journal", checkable=True)
+        self.log = QPlainTextEdit(readOnly=True)
+        self.log.setMaximumBlockCount(2000)
+        self.log.setPlaceholderText("Journal du téléchargement")
+        self.log.setVisible(False)
+        self.log_btn.toggled.connect(self.log.setVisible)
+        row = QHBoxLayout()
+        row.addWidget(self.title)
+        row.addWidget(self.bar, 1)
+        row.addWidget(self.detail)
+        row.addWidget(self.cancel_btn)
+        row.addWidget(self.log_btn)
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.addLayout(row)
+        lay.addWidget(self.log)
+        self.total = 0
+        self._speed = 0.0
+        self._sample = (0.0, 0)
+        backend.pull_log.connect(self.log.appendPlainText)
+        backend.pull_progress.connect(self.on_progress)
+        self.setVisible(False)
 
-        # ---- modèles locaux ---------------------------------------------------
+    def started(self, source: str) -> None:
+        self.total, self._speed, self._sample = 0, 0.0, (time.monotonic(), 0)
+        self.log.clear()
+        self.title.setText(f"↓ {source}")
+        self.bar.setRange(0, 0)
+        self.bar.show()
+        self.cancel_btn.show()
+        self.detail.setText("Connexion…")
+        self.setVisible(True)
+
+    def on_progress(self, done: int) -> None:
+        now = time.monotonic()
+        t0, d0 = self._sample
+        if now - t0 >= 0.5:
+            inst = max(0.0, (done - d0) / (now - t0))
+            self._speed = inst if not self._speed else 0.8 * self._speed + 0.2 * inst
+            self._sample = (now, done)
+        text = human_size(done)
+        if self.total:
+            self.bar.setRange(0, 1000)
+            self.bar.setValue(min(1000, done * 1000 // self.total))
+            text += f" / {human_size(self.total)} · {min(100, done * 100 // self.total)} %"
+            if self._speed > 0 and done < self.total:
+                left = int((self.total - done) / self._speed)
+                text += f" · reste {left // 60} min {left % 60:02d}"
+        self.detail.setText(f"{text} · {human_size(self._speed)}/s")
+
+    def finished(self, status: str) -> None:
+        self.bar.hide()
+        self.cancel_btn.hide()
+        self.detail.setText({PULL_OK: "Terminé, modèle activé.",
+                             PULL_CANCELLED: "Annulé (le téléchargement pourra être repris)."}
+                            .get(status, "Échec : voir le journal."))
+        if status not in (PULL_OK, PULL_CANCELLED):
+            self.log_btn.setChecked(True)
+
+
+class InstalledTab(QWidget):
+    def __init__(self, page: "ModelsPage") -> None:
+        super().__init__()
+        self.page = page
+        self.backend = page.backend
+        self._models: dict = {}
         self.table = QTableWidget(0, 5)
         self.table.setHorizontalHeaderLabels(["Modèle", "Type", "Périphérique", "Taille", "État"])
         self.table.horizontalHeader().setSectionResizeMode(0, QHeaderView.Stretch)
@@ -116,127 +188,49 @@ class ModelsPage(QWidget):
         self.table.setSelectionBehavior(QAbstractItemView.SelectRows)
         self.table.setSelectionMode(QAbstractItemView.SingleSelection)
         self.table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self.table.setAccessibleName("Modèles installés")
         self.table.itemSelectionChanged.connect(self._update_buttons)
 
         self.toggle_btn = QPushButton("Activer")
         self.toggle_btn.clicked.connect(self.toggle_selected)
-        self.device_box = QComboBox()
-        for label, value in DEVICES[1:]:
-            self.device_box.addItem(label, value)
-        self.device_btn = QPushButton("Changer de périphérique")
+        self.device_box = device_combo()
+        self.device_box.setAccessibleName("Périphérique du modèle sélectionné")
+        self.device_btn = QPushButton("Appliquer")
+        self.device_btn.setToolTip("Réécrit le graphe du modèle pour ce périphérique")
         self.device_btn.clicked.connect(self.change_device)
-        self.delete_btn = QPushButton("Supprimer")
+        self.delete_btn = QPushButton("Retirer…")
         self.delete_btn.clicked.connect(self.delete_selected)
         self.import_btn = QPushButton("Importer…")
         self.import_btn.setToolTip("Ajouter des modèles OpenVINO déjà présents sur le disque, sans les copier")
         self.import_btn.clicked.connect(self.import_clicked)
         actions = QHBoxLayout()
-        actions.addWidget(self.import_btn)
         actions.addWidget(self.toggle_btn)
-        actions.addStretch(1)
+        actions.addSpacing(12)
+        actions.addWidget(QLabel("Périphérique"))
         actions.addWidget(self.device_box)
         actions.addWidget(self.device_btn)
         actions.addStretch(1)
         actions.addWidget(self.delete_btn)
-
-        local = QGroupBox("Modèles installés")
-        lv = QVBoxLayout(local)
-        lv.addWidget(self.table)
-        lv.addLayout(actions)
-
-        # ---- téléchargement ---------------------------------------------------
-        self.search = QLineEdit()
-        self.search.setPlaceholderText("Rechercher sur Hugging Face (ex. qwen3, phi-4, whisper)…")
-        self.search.setClearButtonEnabled(True)
-        self.gguf = QCheckBox("GGUF")
-        self.gguf.setToolTip("Chercher des modèles GGUF au lieu de modèles au format OpenVINO")
-        self.results = QListWidget()
-        self.results.itemSelectionChanged.connect(self._on_result_selected)
-        self._debounce = QTimer(self)
-        self._debounce.setSingleShot(True)
-        self._debounce.setInterval(350)
-        self._debounce.timeout.connect(self.run_search)
-        self.search.textChanged.connect(lambda _t: self._debounce.start())
-        self.gguf.toggled.connect(lambda _c: self.run_search())
-
-        self.source = QLineEdit()
-        self.source.setPlaceholderText("organisation/modèle  (ex. OpenVINO/Qwen3-8B-int4-ov)")
-        self.gguf_file = QComboBox()
-        self.gguf_file.setEditable(True)
-        self.gguf_file.setMinimumWidth(240)
-        self.gguf_file.lineEdit().setPlaceholderText("fichier .gguf (modèles GGUF uniquement)")
-        self.pull_device = QComboBox()
-        for label, value in DEVICES:
-            self.pull_device.addItem(label, value)
-        default = backend.settings["default_device"]
-        self.pull_device.setCurrentIndex(max(0, self.pull_device.findData(default)))
-        self.pull_btn = QPushButton("Télécharger")
-        self.pull_btn.clicked.connect(self.on_pull_clicked)
-        self.progress = QProgressBar()
-        self.progress.setRange(0, 0)
-        self.progress.hide()
-        self.progress_label = QLabel()
-        self.progress_label.hide()
-        self._pull_total = 0
-        self._pull_sample = (0.0, 0)
-        self._size_reply: QNetworkReply | None = None
-        self.log = QPlainTextEdit()
-        self.log.setReadOnly(True)
-        self.log.setMaximumBlockCount(2000)
-        self.log.setPlaceholderText("Journal du téléchargement")
-
-        srow = QHBoxLayout()
-        srow.addWidget(self.search, 1)
-        srow.addWidget(self.gguf)
-        prow = QHBoxLayout()
-        prow.addWidget(self.source, 2)
-        prow.addWidget(self.gguf_file, 1)
-        prow.addWidget(QLabel("sur"))
-        prow.addWidget(self.pull_device)
-        prow.addWidget(self.pull_btn)
-
-        remote = QGroupBox("Télécharger un modèle")
-        rv = QVBoxLayout(remote)
-        rv.addLayout(srow)
-        rv.addWidget(self.results, 2)
-        rv.addLayout(prow)
-        brow = QHBoxLayout()
-        brow.addWidget(self.progress, 1)
-        brow.addWidget(self.progress_label)
-        rv.addLayout(brow)
-        rv.addWidget(self.log, 1)
-
-        split = QSplitter(Qt.Vertical)
-        split.addWidget(local)
-        split.addWidget(remote)
-        split.setStretchFactor(0, 2)
-        split.setStretchFactor(1, 3)
+        actions.addWidget(self.import_btn)
         lay = QVBoxLayout(self)
-        lay.addWidget(split)
+        lay.addWidget(self.table, 1)
+        lay.addLayout(actions)
 
-        backend.models_changed.connect(self.refresh)
-        backend.pull_log.connect(self.log.appendPlainText)
-        backend.pull_finished.connect(self._on_pull_finished)
-        backend.pull_progress.connect(self._on_pull_progress)
-        self.refresh()
-        self._searched_once = False
-
-    def showEvent(self, event) -> None:
-        super().showEvent(event)
-        if not self._searched_once:
-            self._searched_once = True
-            self.run_search()
-
-    # ------------------------------------------------------------ modèles locaux
     def refresh(self) -> None:
         selected = self._selected_name()
         models = self.backend.local_models()
         self._models = {m.name: m for m in models}
+        running = self.backend.state == RUNNING
         self.table.setRowCount(len(models))
         for row, m in enumerate(models):
-            state = "Servi" if m.served else ("Activé" if m.enabled else "Désactivé")
+            if m.served:
+                state = "● Servi"
+            elif m.enabled:
+                state = "◐ Activé, pas encore servi (voir le journal)" if running else "◐ Activé"
+            else:
+                state = "○ Désactivé"
             size = human_size(m.size) + (" (lié)" if m.linked else "")
-            cells = [m.name, TASK_LABELS.get(m.task, m.task), m.device or "Auto", size, state]
+            cells = [m.name, TASK_LABELS.get(m.task, m.task), m.device or "Automatique", size, state]
             for col, text in enumerate(cells):
                 self.table.setItem(row, col, QTableWidgetItem(text))
             if m.name == selected:
@@ -248,48 +242,47 @@ class ModelsPage(QWidget):
         item = self.table.item(row, 0) if row >= 0 else None
         return item.text() if item and item.isSelected() else ""
 
+    def _selected(self):
+        return self._models.get(self._selected_name())
+
     def _update_buttons(self) -> None:
-        m = self._models.get(self._selected_name())
+        m = self._selected()
         for w in (self.toggle_btn, self.delete_btn, self.device_btn, self.device_box):
             w.setEnabled(m is not None)
         self.toggle_btn.setText("Désactiver" if m and m.enabled else "Activer")
         if m:
-            i = self.device_box.findData(m.device.split(".")[0])
-            if i >= 0:
-                self.device_box.setCurrentIndex(i)
+            self.device_box.setCurrentIndex(max(0, self.device_box.findData(m.device.split(".")[0])))
 
     def _report(self, ok: bool, out: str, title: str) -> None:
         if not ok:
             QMessageBox.warning(self, title, out or "La commande ovms a échoué.")
 
     def toggle_selected(self) -> None:
-        m = self._models.get(self._selected_name())
+        m = self._selected()
         if m:
             ok, out = self.backend.disable(m.name) if m.enabled else self.backend.enable(m.name)
             self._report(ok, out, "Activation du modèle")
 
     def change_device(self) -> None:
-        m = self._models.get(self._selected_name())
+        m = self._selected()
         if m:
             ok, out = self.backend.set_device(m.name, self.device_box.currentData())
             self._report(ok, out, "Changement de périphérique")
 
     def delete_selected(self) -> None:
-        m = self._models.get(self._selected_name())
+        m = self._selected()
         if not m:
             return
         question = (f"Retirer « {m.name} » ? Seuls les liens sont supprimés : les fichiers "
                     "d'origine restent en place." if m.linked else
                     f"Supprimer définitivement « {m.name} » ({human_size(m.size)}) du disque ?")
-        answer = QMessageBox.question(self, "Supprimer le modèle", question)
-        if answer == QMessageBox.Yes:
+        if QMessageBox.question(self, "Retirer le modèle", question) == QMessageBox.Yes:
             ok, out = self.backend.delete(m.name)
             self._report(ok, out, "Suppression du modèle")
 
     def import_clicked(self) -> None:
         start = "/var/lib/ovmodels" if Path("/var/lib/ovmodels").is_dir() else str(Path.home())
-        folder = QFileDialog.getExistingDirectory(self, "Dossier contenant des modèles OpenVINO",
-                                                  start)
+        folder = QFileDialog.getExistingDirectory(self, "Dossier contenant des modèles OpenVINO", start)
         if folder:
             self.import_from(Path(folder))
 
@@ -306,7 +299,7 @@ class ModelsPage(QWidget):
             if dialog.exec() != QDialog.Accepted:
                 return []
         if not self.backend.ovms:            # --configure et --add_to_config
-            QMessageBox.warning(self, "Importer", "Exécutable ovms introuvable : configurez-le dans Réglages.")
+            QMessageBox.warning(self, "Importer", "Moteur introuvable : voir la page Moteur.")
             return []
         errors = []
         for src, name, task, device, options in dialog.selection():
@@ -317,6 +310,79 @@ class ModelsPage(QWidget):
         if errors:
             QMessageBox.warning(self, "Importer", "\n\n".join(errors))
         return errors
+
+
+class CatalogTab(QWidget):
+    def __init__(self, page: "ModelsPage") -> None:
+        super().__init__()
+        self.page = page
+        self.backend = page.backend
+        self._search_reply: QNetworkReply | None = None
+        self._files_reply: QNetworkReply | None = None
+        self._size_reply: QNetworkReply | None = None
+        self._searched_once = False
+
+        self.search = QLineEdit()
+        self.search.setPlaceholderText("Rechercher sur Hugging Face (ex. qwen3, phi-4, whisper)…")
+        self.search.setClearButtonEnabled(True)
+        self.search.setAccessibleName("Recherche Hugging Face")
+        self.fmt_ov = QRadioButton("OpenVINO")
+        self.fmt_ov.setChecked(True)
+        self.gguf = QRadioButton("GGUF")
+        self.gguf.setToolTip("Modèles GGUF (génération de texte seulement)")
+        fmt = QButtonGroup(self)
+        fmt.addButton(self.fmt_ov)
+        fmt.addButton(self.gguf)
+        self.results = QListWidget()
+        self.results.setAccessibleName("Résultats de la recherche")
+        self.results.itemSelectionChanged.connect(self._on_result_selected)
+        self._debounce = QTimer(self, singleShot=True, interval=350)
+        self._debounce.timeout.connect(self.run_search)
+        self.search.textChanged.connect(lambda _t: self._debounce.start())
+        self.gguf.toggled.connect(self._on_format)
+
+        self.source = QLineEdit()
+        self.source.setPlaceholderText("organisation/modèle  (ex. OpenVINO/Qwen3-8B-int4-ov)")
+        self.source.setAccessibleName("Modèle à télécharger")
+        self.gguf_file = QComboBox()
+        self.gguf_file.setEditable(True)
+        self.gguf_file.setMinimumWidth(240)
+        self.gguf_file.lineEdit().setPlaceholderText("fichier .gguf")
+        self.gguf_file.setVisible(False)
+        self.pull_device = device_combo(self.backend.settings["default_device"])
+        self.pull_device.setAccessibleName("Périphérique du modèle téléchargé")
+        self.pull_btn = QPushButton("Télécharger")
+        self.pull_btn.clicked.connect(self.on_pull_clicked)
+
+        srow = QHBoxLayout()
+        srow.addWidget(self.search, 1)
+        srow.addWidget(self.fmt_ov)
+        srow.addWidget(self.gguf)
+        prow = QHBoxLayout()
+        prow.addWidget(self.source, 2)
+        prow.addWidget(self.gguf_file, 1)
+        prow.addWidget(QLabel("sur"))
+        prow.addWidget(self.pull_device)
+        prow.addWidget(self.pull_btn)
+        lay = QVBoxLayout(self)
+        lay.addLayout(srow)
+        lay.addWidget(self.results, 1)
+        lay.addLayout(prow)
+
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        if not self.backend.pulling():
+            # le périphérique par défaut a pu changer dans Réglages
+            self.pull_device.setCurrentIndex(max(0, self.pull_device.findData(
+                self.backend.settings["default_device"])))
+        if not self._searched_once:      # aucune requête réseau tant que l'onglet n'est pas ouvert
+            self._searched_once = True
+            self.run_search()
+
+    def _on_format(self, gguf: bool) -> None:
+        self.gguf_file.setVisible(gguf)
+        self.gguf_file.clear()
+        self.run_search()
 
     # ----------------------------------------------------------------- recherche
     def _hf(self) -> str:
@@ -358,10 +424,11 @@ class ModelsPage(QWidget):
             models = json.loads(bytes(reply.readAll()).decode("utf-8"))
         except ValueError:
             models = []
-        installed = set(self._models)
+        installed = {m.name for m in self.backend.local_models(with_size=False)}
         for m in models if isinstance(models, list) else []:
             mid = m.get("id", "")
-            extra = [m.get("pipeline_tag") or "", f"{m.get('downloads', 0):,} téléch.".replace(",", " ")]
+            downloads = f"{m.get('downloads', 0):,}".replace(",", " ")
+            extra = [m.get("pipeline_tag") or "", f"{downloads} téléchargements"]
             if mid in installed:
                 extra.append("installé")
             item = QListWidgetItem(f"{mid}    —  {' · '.join(e for e in extra if e)}")
@@ -385,10 +452,11 @@ class ModelsPage(QWidget):
             reply.finished.connect(lambda: self._on_files(reply))
 
     def _on_files(self, reply: QNetworkReply) -> None:
-        if reply is self._files_reply:
+        current = reply is self._files_reply
+        if current:
             self._files_reply = None
         reply.deleteLater()
-        if reply.error() != QNetworkReply.NoError:
+        if not current or reply.error() != QNetworkReply.NoError:
             return
         try:
             info = json.loads(bytes(reply.readAll()).decode("utf-8"))
@@ -413,52 +481,59 @@ class ModelsPage(QWidget):
                                     "Indiquez un modèle sous la forme organisation/modèle.")
             return
         if not self.backend.ovms:
-            QMessageBox.warning(self, "Télécharger un modèle",
-                                "Exécutable ovms introuvable : configurez-le dans Réglages.")
+            QMessageBox.warning(self, "Télécharger un modèle", "Moteur introuvable : voir la page Moteur.")
             return
-        self.log.clear()
-        self.progress.setRange(0, 0)
-        self.progress.show()
-        self.progress_label.setText("Connexion…")
-        self.progress_label.show()
-        self.pull_btn.setText("Annuler")
-        gguf = self.gguf_file.currentText().strip()
+        gguf = self.gguf_file.currentText().strip() if self.gguf.isChecked() else ""
         gguf = gguf if gguf.endswith(".gguf") else ""
-        self._pull_total, self._pull_sample = 0, (time.monotonic(), 0)
+        if self._size_reply is not None:
+            self._size_reply.abort()
+        self.page.banner.started(source)
+        self.pull_btn.setText("Annuler")
         reply = self._hf_get(f"{self._hf()}/api/models/{quote(source)}?blobs=true")
         self._size_reply = reply
         reply.finished.connect(lambda: self._on_size(reply, gguf))
-        self.backend.pull(source, device=self.pull_device.currentData(),
-                          gguf_filename=gguf)
+        self.backend.pull(source, device=self.pull_device.currentData(), gguf_filename=gguf)
 
     def _on_size(self, reply: QNetworkReply, gguf: str) -> None:
         """Taille totale du dépôt Hugging Face, pour afficher un vrai pourcentage."""
-        if reply is self._size_reply:
+        current = reply is self._size_reply
+        if current:
             self._size_reply = None
         reply.deleteLater()
-        if reply.error() != QNetworkReply.NoError:
-            return
+        if not current or reply.error() != QNetworkReply.NoError:
+            return                      # réponse d'un téléchargement précédent : ignorée
         try:
-            self._pull_total = repo_total_size(json.loads(bytes(reply.readAll()).decode("utf-8")), gguf)
+            self.page.banner.total = repo_total_size(
+                json.loads(bytes(reply.readAll()).decode("utf-8")), gguf)
         except (ValueError, AttributeError, TypeError):
             pass
 
-    def _on_pull_progress(self, done: int) -> None:
-        now = time.monotonic()
-        t0, d0 = self._pull_sample
-        speed = max(0.0, (done - d0) / (now - t0)) if now > t0 else 0.0
-        self._pull_sample = (now, done)
-        text = human_size(done)
-        if self._pull_total:
-            self.progress.setRange(0, 1000)
-            self.progress.setValue(min(1000, done * 1000 // self._pull_total))
-            text += f" / {human_size(self._pull_total)}"
-        self.progress_label.setText(f"{text} · {human_size(speed)}/s")
 
-    def _on_pull_finished(self, ok: bool, _name: str) -> None:
-        self.progress.hide()
-        self.progress_label.setText("Terminé." if ok else "Échec — voir le journal ci-dessous.")
-        self.pull_btn.setText("Télécharger")
+class ModelsPage(QWidget):
+    def __init__(self, backend: Backend) -> None:
+        super().__init__()
+        self.backend = backend
+        self.banner = PullBanner(backend)
+        self.tabs = QTabWidget()
+        self.installed = InstalledTab(self)
+        self.catalog = CatalogTab(self)
+        self.tabs.addTab(self.installed, "Installés")
+        self.tabs.addTab(self.catalog, "Catalogue Hugging Face")
+        lay = QVBoxLayout(self)
+        lay.addWidget(self.banner)
+        lay.addWidget(self.tabs, 1)
+        backend.models_changed.connect(self.refresh)
+        backend.state_changed.connect(lambda _s: self.refresh())
+        backend.pull_finished.connect(self._on_pull_finished)
+        self.refresh()
+
+    def refresh(self) -> None:
+        self.installed.refresh()
+        self.tabs.setTabText(0, f"Installés ({self.installed.table.rowCount()})")
+
+    def _on_pull_finished(self, status: str, _name: str) -> None:
+        self.banner.finished(status)
+        self.catalog.pull_btn.setText("Télécharger")
 
 
 def repo_total_size(info: dict, gguf: str = "") -> int:

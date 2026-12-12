@@ -43,6 +43,12 @@ if "--add_to_config" in a or "--remove_from_config" in a:
     c["mediapipe_config_list"] = lst; Path(cfg).write_text(json.dumps(c)); sys.exit(0)
 
 cfg = opt("--config_path")
+# Ligne témoin, au format d'OVMS 2026.5 (modelmanager.cpp) ; coupée en deux écritures pour
+# vérifier que l'interface recolle les lignes. Un moteur « installé » lit sa propre variable.
+devices = os.environ.get("OVMS_FAKE_ENGINE_DEVICES" if "/engines/" in sys.argv[0] else "OVMS_FAKE_DEVICES", "CPU")
+sys.stdout.write("[2026-12-12 01:10:02.666][1][modelmanager][info][modelmanager.cpp:238] Available dev")
+sys.stdout.flush(); time.sleep(0.05)
+print(f"ices for Open VINO: {devices}", flush=True)
 class H(BaseHTTPRequestHandler):
     def log_message(self, *x): pass
     def do_GET(self):

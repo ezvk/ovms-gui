@@ -3,18 +3,21 @@
 from __future__ import annotations
 
 import json
+import logging
+import logging.handlers
 import os
 import re
 import shlex
 import shutil
+import socket
 import subprocess
-import time
 from dataclasses import dataclass
 from pathlib import Path
 
 from PySide6.QtCore import QObject, QProcess, QProcessEnvironment, QTimer, QUrl, Signal
 from PySide6.QtNetwork import QNetworkAccessManager, QNetworkReply, QNetworkRequest
 
+from . import engines
 from .config import DATA_DIR, Settings
 
 STOPPED, STARTING, RUNNING, EXTERNAL, ERROR = "stopped", "starting", "running", "external", "error"
@@ -23,9 +26,15 @@ STATE_LABELS = {
     STOPPED: "Arrêté",
     STARTING: "Démarrage…",
     RUNNING: "En marche",
-    EXTERNAL: "En marche (lancé hors de l'application)",
+    EXTERNAL: "Serveur externe",
     ERROR: "Erreur",
 }
+STATE_HINTS = {
+    EXTERNAL: "Un serveur lancé hors de l'application répond sur ce port ; il n'est pas géré ici.",
+}
+
+# Statut de fin d'un téléchargement
+PULL_OK, PULL_CANCELLED, PULL_FAILED = "ok", "cancelled", "failed"
 
 TASKS = {
     "HttpLLMCalculator": "text_generation",
@@ -36,24 +45,19 @@ TASKS = {
     "T2sCalculator": "text2speech",
 }
 TASK_LABELS = {
-    "text_generation": "Texte (LLM)",
+    "text_generation": "Texte",
     "embeddings": "Embeddings",
-    "rerank": "Rerank",
+    "rerank": "Reclassement",
     "image_generation": "Image",
     "speech2text": "Transcription",
     "text2speech": "Synthèse vocale",
     "": "?",
 }
+DEVICES = [("Automatique", ""), ("CPU", "CPU"), ("GPU", "GPU"), ("NPU", "NPU")]
 
-# Paquets officiels (builds hebdomadaires, cf. doc « Deploying Model Server on Baremetal »)
-OVMS_PACKAGES = {
-    "Ubuntu 24.04 (et dérivés récents)": "ovms_ubuntu24.tar.gz",
-    "Ubuntu 26.04": "ovms_ubuntu26.tar.gz",
-    "RHEL 9 / Fedora": "ovms_redhat9.tar.gz",
-}
-OVMS_PACKAGE_BASE = (
-    "https://storage.openvinotoolkit.org/repositories/openvino_model_server/packages/weekly/latest/"
-)
+# Sondage de /v3/models selon l'état : vite pendant un démarrage, rarement à l'arrêt.
+POLL_MS = {STARTING: 1000, RUNNING: 3000, EXTERNAL: 3000, STOPPED: 10000, ERROR: 10000}
+HEALTH_MISSES = 3      # échecs de suite avant de quitter RUNNING (un chargement NPU peut tarder)
 
 
 @dataclass
@@ -66,6 +70,20 @@ class LocalModel:
     served: bool = False
     size: int = 0
     linked: bool = False        # importé : liens vers un dossier existant, pas une copie
+
+
+def parse_graph(text: str) -> tuple[str, str]:
+    """(tâche, périphérique) d'un graph.pbtxt d'OVMS."""
+    task = next((t for calc, t in TASKS.items() if calc in text), "")
+    m = re.search(r'(?:target_)?device:\s*"([^"]*)"', text)
+    return task, (m.group(1) if m else "")
+
+
+def read_graph(path: Path) -> tuple[str, str]:
+    try:
+        return parse_graph((path / "graph.pbtxt").read_text(encoding="utf-8", errors="replace"))
+    except OSError:
+        return "", ""
 
 
 def is_model_dir(path: Path) -> bool:
@@ -99,12 +117,9 @@ def find_model_dirs(root: Path, max_depth: int = 3) -> list[Path]:
 
 def guess_task(path: Path) -> str:
     """Tâche OVMS probable d'un dossier de modèle : graph.pbtxt, sinon fichiers et config.json."""
-    graph = path / "graph.pbtxt"
-    if graph.is_file():
-        text = graph.read_text(encoding="utf-8", errors="replace")
-        task = next((t for calc, t in TASKS.items() if calc in text), "")
-        if task:
-            return task
+    task, _ = read_graph(path)
+    if task:
+        return task
     if (path / "openvino_encoder_model.xml").exists() and (path / "openvino_decoder_model.xml").exists():
         return "speech2text"
     try:
@@ -122,12 +137,7 @@ def guess_task(path: Path) -> str:
 
 
 def graph_device(path: Path) -> str:
-    try:
-        text = (path / "graph.pbtxt").read_text(encoding="utf-8", errors="replace")
-    except OSError:
-        return ""
-    m = re.search(r'(?:target_)?device:\s*"([^"]*)"', text)
-    return m.group(1) if m else ""
+    return read_graph(path)[1]
 
 
 # Champs d'un graph.pbtxt que --configure réécrit de lui-même : jamais repassés en option.
@@ -157,15 +167,26 @@ def graph_options(path: Path) -> dict[str, str]:
 def human_size(n: float) -> str:
     for unit in ("o", "Ko", "Mo", "Go"):
         if n < 1024 or unit == "Go":
-            return f"{n:.0f} {unit}" if unit in ("o", "Ko") else f"{n:.1f} {unit}"
+            return f"{n:.0f} {unit}" if unit in ("o", "Ko") else f"{n:.1f} {unit}".replace(".", ",")
         n /= 1024
     return ""
 
 
 def dir_size(path: Path) -> int:
-    """Taille des fichiers, liens suivis (un modèle importé compte pour sa vraie taille)."""
+    """Taille des fichiers, liens suivis (un modèle importé compte pour sa vraie taille).
+    Un lien vers un dossier parent n'est parcouru qu'une fois."""
     total = 0
-    for root, _dirs, files in os.walk(path, followlinks=True):
+    seen: set[tuple[int, int]] = set()
+    for root, dirs, files in os.walk(path, followlinks=True):
+        try:
+            st = os.stat(root)
+        except OSError:
+            dirs[:] = []
+            continue
+        if (st.st_dev, st.st_ino) in seen:
+            dirs[:] = []
+            continue
+        seen.add((st.st_dev, st.st_ino))
         for f in files:
             try:
                 total += os.stat(os.path.join(root, f)).st_size
@@ -174,85 +195,123 @@ def dir_size(path: Path) -> int:
     return total
 
 
+def present_devices() -> set[str]:
+    """Périphériques que le noyau expose : un nœud de rendu (GPU) et un nœud accel (NPU)."""
+    out = {"CPU"}
+    if any(Path("/dev/dri").glob("renderD*")):
+        out.add("GPU")
+    if any(Path("/dev/accel").glob("accel*")):
+        out.add("NPU")
+    return out
+
+
+def attach_lines(proc: QProcess, emit) -> None:
+    """Sortie de proc → emit, ligne par ligne, sans couper une ligne ni un caractère UTF-8
+    entre deux lectures (\\r compte comme une fin de ligne : barres de progression)."""
+    buf = bytearray()
+
+    def read() -> None:
+        try:
+            data = bytes(proc.readAllStandardOutput())
+        except RuntimeError:                 # QProcess déjà détruit (fermeture de l'application)
+            return
+        buf.extend(data.replace(b"\r", b"\n"))
+        *lines, rest = bytes(buf).split(b"\n")
+        buf[:] = rest
+        for raw in lines:
+            if raw.strip():
+                emit(raw.decode("utf-8", "replace").rstrip())
+
+    def flush(*_args) -> None:
+        read()
+        if buf.strip():
+            emit(bytes(buf).decode("utf-8", "replace").rstrip())
+        buf.clear()
+
+    proc.readyReadStandardOutput.connect(read)
+    proc.finished.connect(flush)     # branché AVANT les autres slots : le reliquat sort d'abord
+
+
+def _file_logger() -> logging.Logger:
+    log = logging.getLogger("ovms_gui.file")
+    if not log.handlers:
+        log.propagate = False
+        log.setLevel(logging.INFO)
+        try:
+            logs = DATA_DIR / "logs"
+            logs.mkdir(parents=True, exist_ok=True)
+            h = logging.handlers.RotatingFileHandler(logs / "ovms-gui.log", maxBytes=2_000_000,
+                                                     backupCount=1, encoding="utf-8")
+            h.setFormatter(logging.Formatter("%(asctime)s %(message)s", "%Y-%m-%d %H:%M:%S"))
+            log.addHandler(h)
+        except OSError:
+            log.addHandler(logging.NullHandler())
+    return log
+
+
 class Backend(QObject):
     state_changed = Signal(str)
     log_line = Signal(str)
     models_changed = Signal()
+    devices_changed = Signal(object)       # set[str] vu par le serveur, ou None
+    probed = Signal()                      # premier sondage du port terminé
     pull_log = Signal(str)
-    pull_finished = Signal(bool, str)      # succès, nom du modèle
+    pull_finished = Signal(str, str)       # PULL_*, nom du modèle
     pull_progress = Signal(int)            # octets déjà présents sur le disque
-    install_log = Signal(str)
-    install_finished = Signal(bool)
 
     def __init__(self, settings: Settings, parent: QObject | None = None) -> None:
         super().__init__(parent)
         self.settings = settings
         self.state = STOPPED
         self.served: set[str] = set()
+        self.devices: set[str] | None = None
         self.last_command = ""
-        self._help_text: str | None = None
-        self._crashed = False
+        self.has_probed = False
+        self._help: dict[tuple[str, float], str] = {}
         self._stopping = False
+        self._restart_pending = False
+        self._gen = 0
+        self._misses = 0
         self._size_cache: dict[str, tuple[float, int]] = {}
 
         self.proc = QProcess(self)
         self.proc.setProcessChannelMode(QProcess.MergedChannels)
-        self.proc.readyReadStandardOutput.connect(lambda: self._drain(self.proc, self.log_line))
+        attach_lines(self.proc, self._server_line)
         self.proc.finished.connect(self._on_server_exit)
         self.proc.errorOccurred.connect(self._on_server_error)
 
         self.pull_proc: QProcess | None = None
         self.pull_name = ""
+        self._pull_cancelled = False
         self._pull_timer = QTimer(self)
         self._pull_timer.setInterval(1000)
         self._pull_timer.timeout.connect(
             lambda: self.pull_progress.emit(dir_size(self.settings.repo / self.pull_name)))
 
-        # Journal sur disque (serveur, téléchargements, installation) pour le diagnostic
-        self._logfile = None
-        try:
-            logs = DATA_DIR / "logs"
-            logs.mkdir(parents=True, exist_ok=True)
-            path = logs / "ovms-gui.log"
-            if path.exists() and path.stat().st_size > 2_000_000:
-                path.replace(logs / "ovms-gui.log.1")
-            self._logfile = open(path, "a", buffering=1, encoding="utf-8")
-        except OSError:
-            pass
-        for sig, tag in ((self.log_line, "serveur"), (self.pull_log, "pull"),
-                         (self.install_log, "install")):
-            sig.connect(lambda line, tag=tag: self._write_log(tag, line))
-        self.install_proc: QProcess | None = None
+        # Journal sur disque (serveur, téléchargements, moteurs) pour le diagnostic
+        self._file = _file_logger()
+        self.log_line.connect(lambda line: self._file.info("[serveur] %s", line))
+        self.pull_log.connect(lambda line: self._file.info("[pull] %s", line))
 
         self.nam = QNetworkAccessManager(self)
         self._health_reply: QNetworkReply | None = None
         self.timer = QTimer(self)
-        self.timer.setInterval(2000)
+        self.timer.setInterval(POLL_MS[self.state])
         self.timer.timeout.connect(self.poll)
         self.timer.start()
         QTimer.singleShot(0, self.poll)
 
     # ------------------------------------------------------------------ outils
-    def _write_log(self, tag: str, line: str) -> None:
-        if self._logfile:
-            try:
-                self._logfile.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} [{tag}] {line}\n")
-            except OSError:
-                pass
+    def write_log(self, tag: str, line: str) -> None:
+        self._file.info("[%s] %s", tag, line)
 
     @property
     def ovms(self) -> str | None:
-        return self.settings.find_ovms()
+        """Exécutable du moteur choisi dans les réglages, ou None. Aucun repli."""
+        return engines.resolve(self.settings["engine"], self.settings["ovms_bin"])
 
     def _env(self) -> QProcessEnvironment:
         env = QProcessEnvironment.systemEnvironment()
-        ovms = self.ovms
-        if ovms:
-            lib = Path(ovms).resolve().parent.parent / "lib"
-            # uniquement le dossier lib du paquet OVMS, jamais un ~/.local/lib ou /usr/lib quelconque
-            if lib.is_dir() and any(lib.glob("libopenvino*")):
-                old = env.value("LD_LIBRARY_PATH", "")
-                env.insert("LD_LIBRARY_PATH", f"{lib}:{old}" if old else str(lib))
         env.insert("OVMS_MODEL_REPOSITORY_PATH", str(self.settings.repo))
         if self.settings["hf_token"]:
             env.insert("HF_TOKEN", self.settings["hf_token"])
@@ -265,10 +324,11 @@ class Backend(QObject):
         return {k: env.value(k) for k in env.keys()}
 
     def _run(self, args: list[str], timeout: int = 60) -> tuple[bool, str]:
-        """Exécute une commande ovms courte (gestion de config) et renvoie (ok, sortie)."""
+        """Exécute une commande ovms courte (gestion de config) et renvoie (ok, sortie).
+        Synchrone : mesuré à 18 ms pour --help sur utu (2026-12-12)."""
         ovms = self.ovms
         if not ovms:
-            return False, "Exécutable ovms introuvable (voir Réglages)."
+            return False, "Moteur introuvable (voir la page Moteur)."
         try:
             r = subprocess.run([ovms, *args], env=self._env_dict(), capture_output=True,
                                text=True, timeout=timeout)
@@ -277,28 +337,30 @@ class Backend(QObject):
         return r.returncode == 0, (r.stdout + r.stderr).strip()
 
     def supports(self, option: str) -> bool:
-        """Vrai si la version d'ovms installée connaît cette option."""
-        if self._help_text is None:
-            self._help_text = self._run(["--help"], timeout=15)[1]
-        return option in self._help_text
+        """Vrai si le moteur choisi connaît cette option (aide mise en cache par binaire)."""
+        exe = self.ovms or ""
+        try:
+            key = (exe, os.stat(exe).st_mtime)
+        except OSError:
+            return False
+        if key not in self._help:
+            ok, out = self._run(["--help"], timeout=15)
+            if not ok:
+                return False                      # un échec n'est jamais mis en cache
+            self._help[key] = out
+        return option in self._help[key]
 
     def version(self) -> str:
         ok, out = self._run(["--version"], timeout=15)
         return out.splitlines()[0] if ok and out else ""
 
     def reset_probe(self) -> None:
-        self._help_text = None
-
-    @staticmethod
-    def _drain(proc: QProcess, signal) -> None:
-        data = bytes(proc.readAllStandardOutput()).decode("utf-8", "replace")
-        for line in data.replace("\r", "\n").split("\n"):
-            if line.strip():
-                signal.emit(line.rstrip())
+        self._help.clear()
 
     def _set_state(self, state: str) -> None:
         if state != self.state:
             self.state = state
+            self.timer.setInterval(POLL_MS[state])
             self.state_changed.emit(state)
 
     # ----------------------------------------------------------------- serveur
@@ -309,6 +371,7 @@ class Backend(QObject):
             cfg.write_text('{\n    "model_config_list": []\n}\n', encoding="utf-8")
 
     def server_args(self) -> list[str]:
+        """Arguments du serveur. Lève ValueError si « Options ovms en plus » est mal formé."""
         s = self.settings
         args = [
             "--rest_port", str(int(s["rest_port"])),
@@ -320,46 +383,46 @@ class Backend(QObject):
         if idle > 0 and self.supports("idle_unload_timeout_seconds"):
             args += ["--idle_unload_timeout_seconds", str(idle)]
         if s["use_cache"]:
-            cache = DATA_DIR / "cache"
+            cache = engines.cache_dir(s["engine"])
             cache.mkdir(parents=True, exist_ok=True)
             args += ["--cache_dir", str(cache)]
         if s["extra_args"].strip():
             args += shlex.split(s["extra_args"])
         return args
 
-    def gpu_diagnostic(self) -> list[str]:
-        """Ce dont OpenVINO a besoin pour voir un GPU, tel que le verra le processus ovms."""
-        env = self._env()
-        nodes = sorted(Path("/dev/dri").glob("renderD*")) if Path("/dev/dri").is_dir() else []
-        access = ", ".join(f"{n.name}:{'ok' if os.access(n, os.R_OK | os.W_OK) else 'accès refusé'}"
-                           for n in nodes) or "aucun"
-        icd_dir = Path(env.value("OCL_ICD_VENDORS", "") or "/etc/OpenCL/vendors")
-        icds = sorted(p.name for p in icd_dir.glob("*.icd")) if icd_dir.is_dir() else []
-        return [
-            f"GPU : nœuds de rendu = {access}",
-            f"GPU : pilotes OpenCL ({icd_dir}) = {', '.join(icds) or 'aucun'}",
-            f"GPU : LD_LIBRARY_PATH = {env.value('LD_LIBRARY_PATH', '') or '(vide)'}",
-        ]
+    def port_taken(self) -> bool:
+        with socket.socket() as sock:
+            sock.settimeout(0.3)
+            return sock.connect_ex(("127.0.0.1", int(self.settings["rest_port"]))) == 0
 
     def is_managed(self) -> bool:
         return self.proc.state() != QProcess.NotRunning
+
+    def _fail(self, message: str) -> None:
+        self.log_line.emit(f"[ovms-gui] {message}")
+        self._set_state(ERROR)
 
     def start(self) -> None:
         if self.is_managed() or self.state == EXTERNAL:
             return
         ovms = self.ovms
         if not ovms:
-            self.log_line.emit("[ovms-gui] Exécutable ovms introuvable : indiquez-le dans Réglages.")
-            self._set_state(ERROR)
-            return
+            return self._fail("Moteur introuvable : " + engines.describe(
+                self.settings["engine"], self.settings["ovms_bin"]) + " (voir la page Moteur).")
+        if self.port_taken():
+            return self._fail(f"Le port {self.settings['rest_port']} est déjà occupé par un autre "
+                              "programme : changez de port dans Réglages.")
+        try:
+            args = self.server_args()
+        except ValueError as e:
+            return self._fail(f"« Options ovms en plus » invalides : {e}")
         self.ensure_repo()
-        args = self.server_args()
         self.last_command = shlex.join([ovms, *args])
         self.log_line.emit(f"[ovms-gui] $ {self.last_command}")
-        for line in self.gpu_diagnostic():
-            self.log_line.emit("[ovms-gui] " + line)
-        self._crashed = False
+        self._gen += 1
         self._stopping = False
+        self._misses = 0
+        self._set_devices(None)
         self.proc.setProcessEnvironment(self._env())
         self.proc.setWorkingDirectory(str(self.settings.repo))
         self.proc.start(ovms, args)
@@ -368,6 +431,7 @@ class Backend(QObject):
     def stop(self, wait: bool = False) -> None:
         if not self.is_managed():
             return
+        self._restart_pending = False          # un arrêt demandé annule un redémarrage en attente
         self._stopping = True
         self.proc.terminate()          # SIGTERM : arrêt propre d'OVMS
         if wait:
@@ -375,30 +439,61 @@ class Backend(QObject):
                 self.proc.kill()
                 self.proc.waitForFinished(3000)
         else:
-            QTimer.singleShot(15000, lambda: self.is_managed() and self._stopping and self.proc.kill())
+            gen = self._gen
+            QTimer.singleShot(15000, lambda: gen == self._gen and self.is_managed()
+                              and self._stopping and self.proc.kill())
+
+    def toggle(self) -> None:
+        if self.is_managed():
+            self.stop()
+        else:
+            self.start()
 
     def restart(self) -> None:
-        if self.is_managed():
-            self.stop(wait=True)
-        self.start()
+        """Sans bloquer l'interface : le démarrage suit la fin du processus."""
+        if not self.is_managed():
+            self.start()
+            return
+        self.stop()
+        self._restart_pending = True
+
+    def _server_line(self, line: str) -> None:
+        self.log_line.emit(line)
+        devices = engines.parse_devices(line)
+        if devices is not None:
+            self._set_devices(devices)
+
+    def _set_devices(self, devices: set[str] | None) -> None:
+        if devices != self.devices:
+            self.devices = devices
+            self.devices_changed.emit(devices)
+            missing = self.missing_devices()
+            if missing:
+                self.log_line.emit(f"[ovms-gui] ⚠ {', '.join(sorted(missing))} présent(s) sur la "
+                                   "machine mais absent(s) pour OVMS : chargeur level-zero ou "
+                                   "pilote introuvable par ce moteur ?")
+
+    def missing_devices(self) -> set[str]:
+        """Périphériques exposés par le noyau mais que le serveur en cours ne voit pas."""
+        return present_devices() - self.devices if self.devices is not None else set()
 
     def _on_server_exit(self, code: int, status) -> None:
         self.served = set()
-        if self._stopping:
+        if self._stopping or self._restart_pending:
             self.log_line.emit("[ovms-gui] Serveur arrêté.")
             self._set_state(STOPPED)
         else:
-            self._crashed = True
             self.log_line.emit(f"[ovms-gui] Le serveur s'est arrêté de façon inattendue (code {code}).")
             self._set_state(ERROR)
         self._stopping = False
         self.models_changed.emit()
+        if self._restart_pending:
+            self._restart_pending = False
+            QTimer.singleShot(0, self.start)
 
     def _on_server_error(self, err) -> None:
         if err == QProcess.FailedToStart:
-            self._crashed = True
-            self.log_line.emit(f"[ovms-gui] Impossible de lancer ovms : {self.proc.errorString()}")
-            self._set_state(ERROR)
+            self._fail(f"Impossible de lancer ovms : {self.proc.errorString()}")
 
     # ------------------------------------------------------------- surveillance
     def request(self, path: str, timeout_ms: int = 0) -> QNetworkRequest:
@@ -427,14 +522,36 @@ class Backend(QObject):
         reply.deleteLater()
 
         if self.is_managed():
-            self._set_state(RUNNING if ok else STARTING)
+            if ok:
+                self._misses = 0
+                self._set_state(RUNNING)
+            elif self.state == RUNNING and self._misses + 1 < HEALTH_MISSES:
+                self._misses += 1
+                return                              # modèle lourd en chargement : on patiente
+            else:
+                self._set_state(STARTING)
         elif ok:
             self._set_state(EXTERNAL)
-        elif not (self._crashed and self.state == ERROR):
+        elif self.state != ERROR:                   # ERROR reste jusqu'au prochain start()
             self._set_state(STOPPED)
         if served != self.served:
             self.served = served
             self.models_changed.emit()
+        if not self.has_probed:
+            self.has_probed = True
+            self.probed.emit()
+
+    def _reload(self) -> None:
+        """Demande à notre serveur de relire sa configuration (jamais à un serveur externe)."""
+        if not self.is_managed():
+            return
+        r = self.nam.post(self.request("/v1/config/reload", 60000), b"")
+
+        def done() -> None:
+            if r.error() != QNetworkReply.NoError:
+                self.log_line.emit(f"[ovms-gui] Rechargement refusé : {r.errorString()}")
+            r.deleteLater()
+        r.finished.connect(done)
 
     # ----------------------------------------------------------------- modèles
     def enabled_names(self) -> set[str]:
@@ -442,8 +559,11 @@ class Backend(QObject):
             cfg = json.loads(self.settings.config_json.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             return set()
-        names = {m.get("name") for m in cfg.get("mediapipe_config_list", [])}
-        names |= {m.get("config", {}).get("name") for m in cfg.get("model_config_list", [])}
+        if not isinstance(cfg, dict):
+            return set()
+        names = {m.get("name") for m in cfg.get("mediapipe_config_list") or [] if isinstance(m, dict)}
+        names |= {(m.get("config") or {}).get("name")
+                  for m in cfg.get("model_config_list") or [] if isinstance(m, dict)}
         return {n for n in names if n}
 
     def local_models(self, with_size: bool = True) -> list[LocalModel]:
@@ -455,15 +575,13 @@ class Backend(QObject):
         for graph in sorted(repo.glob("*/graph.pbtxt")) + sorted(repo.glob("*/*/graph.pbtxt")):
             path = graph.parent
             name = path.relative_to(repo).as_posix()
+            task, device = read_graph(path)
             try:
-                text = graph.read_text(encoding="utf-8", errors="replace")
-            except OSError:
-                text = ""
-            task = next((t for calc, t in TASKS.items() if calc in text), "")
-            m = re.search(r'(?:target_)?device:\s*"([^"]*)"', text)
-            model = LocalModel(name, path, task, m.group(1) if m else "",
-                               name in enabled, name in self.served,
-                               linked=any(p.is_symlink() for p in path.iterdir()))
+                linked = any(p.is_symlink() for p in path.iterdir())
+            except OSError:                       # supprimé entre-temps
+                continue
+            model = LocalModel(name, path, task, device, name in enabled, name in self.served,
+                               linked=linked)
             if with_size:
                 model.size = self._cached_size(path)
             models.append(model)
@@ -485,18 +603,20 @@ class Backend(QObject):
         return [m.name for m in self.local_models(with_size=False)
                 if m.enabled and m.task in ("text_generation", "")]
 
-    def enable(self, name: str) -> tuple[bool, str]:
+    def enable(self, name: str, notify: bool = True) -> tuple[bool, str]:
         self.ensure_repo()
         ok, out = self._run(["--add_to_config", "--config_path", str(self.settings.config_json),
                              "--model_repository_path", str(self.settings.repo),
                              "--model_name", name])
-        self.models_changed.emit()
+        if notify:
+            self.models_changed.emit()
         return ok, out
 
-    def disable(self, name: str) -> tuple[bool, str]:
+    def disable(self, name: str, notify: bool = True) -> tuple[bool, str]:
         ok, out = self._run(["--remove_from_config", "--config_path",
                              str(self.settings.config_json), "--model_name", name])
-        self.models_changed.emit()
+        if notify:
+            self.models_changed.emit()
         return ok, out
 
     def delete(self, name: str) -> tuple[bool, str]:
@@ -505,17 +625,18 @@ class Backend(QObject):
         if repo not in path.parents or not (path / "graph.pbtxt").exists():
             return False, "Chemin de modèle invalide."
         if name in self.enabled_names():
-            ok, out = self.disable(name)
+            ok, out = self.disable(name, notify=False)
             if not ok:
                 return False, out
         try:
             shutil.rmtree(path)
-            Path(str(path) + ".lfswip").unlink(missing_ok=True)
+            Path(str(path) + ".lfswip").unlink(missing_ok=True)   # reste d'un --pull interrompu
             if path.parent != repo and not any(path.parent.iterdir()):
                 path.parent.rmdir()
         except OSError as e:
             return False, str(e)
-        self.models_changed.emit()
+        finally:
+            self.models_changed.emit()
         return True, ""
 
     def import_local(self, source: Path, name: str, task: str, device: str = "",
@@ -533,40 +654,46 @@ class Backend(QObject):
             return False, "Nom invalide : « modèle » ou « organisation/modèle »."
         if not is_model_dir(source):
             return False, f"Aucun modèle OpenVINO (openvino_*.xml) dans {source}."
+        try:
+            extra = shlex.split(options)
+        except ValueError as e:
+            return False, f"Options invalides : {e}"
         self.ensure_repo()
         repo = self.settings.repo.resolve()
         dest = repo / name
-        if dest.exists():
+        if dest.exists() or dest.is_symlink():
             return False, f"« {name} » existe déjà dans le dossier des modèles."
         if source == dest or repo in source.parents:
             return False, "Ce dossier est déjà dans le dossier des modèles."
+
+        def cleanup() -> None:
+            shutil.rmtree(dest, ignore_errors=True)   # liens seulement : la source reste
+            if dest.parent != repo and dest.parent.is_dir() and not any(dest.parent.iterdir()):
+                dest.parent.rmdir()
+
+        source_graph = source / "graph.pbtxt"
         try:
             dest.mkdir(parents=True)
             for entry in sorted(source.iterdir()):
                 if entry.name != "graph.pbtxt":
                     os.symlink(entry, dest / entry.name)
+            if source_graph.is_file() and not extra and device in ("", graph_device(source)):
+                # Graphe d'origine tel quel (il peut porter des réglages propres au modèle).
+                # Une copie, pas un lien : « Changer de périphérique » le réécrira.
+                shutil.copyfile(source_graph, dest / "graph.pbtxt")
+                ok, out = True, ""
+            elif not self.supports("--configure"):
+                ok, out = False, "Ce moteur ne propose pas --configure."
+            else:
+                args = ["--configure", "--model_path", str(dest), "--task", task]
+                if device:
+                    args += ["--target_device", device]
+                ok, out = self._run(args + extra)
+                ok = ok and (dest / "graph.pbtxt").is_file()
         except OSError as e:
-            shutil.rmtree(dest, ignore_errors=True)
-            return False, str(e)
-
-        source_graph = source / "graph.pbtxt"
-        if source_graph.is_file() and not options.strip() and device in ("", graph_device(source)):
-            # Graphe d'origine tel quel (il peut porter des réglages propres au modèle).
-            # Une copie, pas un lien : « Changer de périphérique » le réécrira.
-            shutil.copyfile(source_graph, dest / "graph.pbtxt")
-            ok, out = True, ""
-        elif not self.supports("--configure"):
-            ok, out = False, "Cette version d'ovms ne propose pas --configure."
-        else:
-            args = ["--configure", "--model_path", str(dest), "--task", task]
-            if device:
-                args += ["--target_device", device]
-            ok, out = self._run(args + shlex.split(options))
-            ok = ok and (dest / "graph.pbtxt").is_file()
+            ok, out = False, str(e)
         if not ok:
-            shutil.rmtree(dest, ignore_errors=True)   # liens seulement : la source reste
-            if dest.parent != repo and not any(dest.parent.iterdir()):
-                dest.parent.rmdir()
+            cleanup()
             self.models_changed.emit()
             return False, out or "ovms --configure a échoué."
         return self.enable(name)
@@ -578,22 +705,25 @@ class Backend(QObject):
         le graphe réécrit n'avait plus de ligne device, donc CPU par défaut). Et --configure
         repart des valeurs par défaut : les réglages du graphe actuel (parseurs, lots…) sont
         repassés en options, sauf plugin_config, propre à un périphérique, gardé seulement
-        si le périphérique ne change pas.
+        si le périphérique ne change pas. Périphérique vide = « Automatique » : pas de
+        --target_device (« auto-detected based on available devices », ovms --help).
         """
         if not self.supports("--configure"):
-            return False, ("Cette version d'ovms ne propose pas --configure : "
+            return False, ("Ce moteur ne propose pas --configure : "
                            "retéléchargez le modèle avec le périphérique voulu.")
         path = self.settings.repo / name
-        task = guess_task(path)
-        args = ["--configure", "--model_path", str(path), "--task", task,
-                "--target_device", device]
+        args = ["--configure", "--model_path", str(path), "--task", guess_task(path)]
+        if device:
+            args += ["--target_device", device]
         for key, value in graph_options(path).items():
             if self.supports("--" + key):
                 args += ["--" + key, value]
         note = ""
-        plugin = re.search(r"plugin_config:\s*'([^']*)'",
-                           (path / "graph.pbtxt").read_text(encoding="utf-8", errors="replace")
-                           if (path / "graph.pbtxt").is_file() else "")
+        try:
+            graph = (path / "graph.pbtxt").read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            graph = ""
+        plugin = re.search(r"plugin_config:\s*'([^']*)'", graph)
         if plugin and plugin.group(1) not in ("", "{}"):
             if graph_device(path).split(".")[0] == device:
                 args += ["--plugin_config", plugin.group(1)]
@@ -601,8 +731,8 @@ class Backend(QObject):
                 note = "\nplugin_config retiré (propre à l'ancien périphérique) : " + plugin.group(1)
         ok, out = self._run(args)
         out += note
-        if ok and self.state in (RUNNING, EXTERNAL):
-            self.nam.post(self.request("/v1/config/reload", 60000), b"")
+        if ok:
+            self._reload()
         self.models_changed.emit()
         return ok, out
 
@@ -615,8 +745,8 @@ class Backend(QObject):
         if self.pulling():
             return
         if not ovms:
-            self.pull_log.emit("Exécutable ovms introuvable (voir Réglages).")
-            self.pull_finished.emit(False, source)
+            self.pull_log.emit("Moteur introuvable (voir la page Moteur).")
+            self.pull_finished.emit(PULL_FAILED, source)
             return
         self.ensure_repo()
         args = ["--pull", "--source_model", source, "--model_repository_path",
@@ -629,10 +759,11 @@ class Backend(QObject):
         if task:
             args += ["--task", task]
         self.pull_name = source
+        self._pull_cancelled = False
         proc = QProcess(self)
         proc.setProcessChannelMode(QProcess.MergedChannels)
         proc.setProcessEnvironment(self._env())
-        proc.readyReadStandardOutput.connect(lambda: self._drain(proc, self.pull_log))
+        attach_lines(proc, self.pull_log.emit)
         proc.finished.connect(self._on_pull_done)
         proc.errorOccurred.connect(lambda e: e == QProcess.FailedToStart and (
             self.pull_log.emit(f"Impossible de lancer ovms : {proc.errorString()}"),
@@ -644,6 +775,7 @@ class Backend(QObject):
 
     def cancel_pull(self) -> None:
         if self.pull_proc:
+            self._pull_cancelled = True
             self.pull_log.emit("Annulation… (le téléchargement pourra être repris)")
             self.pull_proc.terminate()
 
@@ -654,36 +786,16 @@ class Backend(QObject):
         proc.deleteLater()
         self._pull_timer.stop()
         name = self.pull_name
-        ok = code == 0 and (self.settings.repo / name / "graph.pbtxt").exists()
-        if ok:
-            en_ok, out = self.enable(name)
+        if self._pull_cancelled:
+            status = PULL_CANCELLED
+            self.pull_log.emit("Téléchargement annulé.")
+        elif code == 0 and (self.settings.repo / name / "graph.pbtxt").exists():
+            status = PULL_OK
+            en_ok, out = self.enable(name, notify=False)
             self.pull_log.emit("Modèle téléchargé et activé." if en_ok
                                else f"Modèle téléchargé, activation impossible : {out}")
         else:
+            status = PULL_FAILED
             self.pull_log.emit(f"Échec du téléchargement (code {code}).")
         self.models_changed.emit()
-        self.pull_finished.emit(ok, name)
-
-    # ------------------------------------------------------- installation d'OVMS
-    def install_ovms(self, package: str) -> None:
-        if self.install_proc is not None:
-            return
-        DATA_DIR.mkdir(parents=True, exist_ok=True)
-        url = OVMS_PACKAGE_BASE + package
-        script = (f"set -e; cd {shlex.quote(str(DATA_DIR))}; "
-                  f"curl -fL --progress-bar -o ovms.tar.gz {shlex.quote(url)}; "
-                  "rm -rf ovms; tar -xzf ovms.tar.gz; rm ovms.tar.gz; ./ovms/bin/ovms --version")
-        proc = QProcess(self)
-        proc.setProcessChannelMode(QProcess.MergedChannels)
-        proc.readyReadStandardOutput.connect(lambda: self._drain(proc, self.install_log))
-        proc.finished.connect(self._on_install_done)
-        self.install_proc = proc
-        self.install_log.emit(f"Téléchargement de {url}")
-        proc.start("sh", ["-c", script])
-
-    def _on_install_done(self, code: int, _status) -> None:
-        proc, self.install_proc = self.install_proc, None
-        if proc:
-            proc.deleteLater()
-        self.reset_probe()
-        self.install_finished.emit(code == 0)
+        self.pull_finished.emit(status, name)

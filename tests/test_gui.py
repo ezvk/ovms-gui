@@ -1,15 +1,31 @@
-"""Test fonctionnel de bout en bout avec le faux ovms (QT_QPA_PLATFORM=offscreen)."""
-import os, sys, tempfile, time
+"""Test fonctionnel de bout en bout avec le faux ovms (QT_QPA_PLATFORM=offscreen).
+
+Lancement : python tests/test_gui.py   (affiche « TOUT EST OK » à la fin)
+"""
+import os, sys, tempfile, threading, time
+from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+from functools import partial
 from pathlib import Path
 
-tmp = Path(tempfile.mkdtemp())
-os.environ.update(QT_QPA_PLATFORM="offscreen", XDG_CONFIG_HOME=str(tmp / "cfg"), XDG_DATA_HOME=str(tmp / "data"))
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+HERE = Path(__file__).resolve().parent
+tmp = Path(tempfile.mkdtemp(prefix="ovms-gui-test-"))
+# Faux « ovms » du système et faux nix-build en tête du PATH : le vrai moteur n'est jamais lancé.
+fakebin = tmp / "bin"; fakebin.mkdir()
+(fakebin / "ovms").symlink_to(HERE / "fake_ovms.py")
+(fakebin / "nix-build").symlink_to(HERE / "fake_nix_build.py")
+builder = tmp / "engine.nix"; builder.write_text("# recette factice\n")
+os.environ.update(QT_QPA_PLATFORM="offscreen", XDG_CONFIG_HOME=str(tmp / "cfg"),
+                  XDG_DATA_HOME=str(tmp / "data"), PATH=f"{fakebin}:{os.environ['PATH']}",
+                  OVMS_GUI_ENGINE_BUILDER=str(builder), FAKE_NIX_STORE=str(tmp / "store"),
+                  OVMS_FAKE_DEVICES="CPU", OVMS_FAKE_ENGINE_DEVICES="CPU")
+sys.path.insert(0, str(HERE.parent))
+for f in ("fake_ovms.py", "fake_nix_build.py"):
+    os.chmod(HERE / f, 0o755)
 
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
-from ovms_gui import backend as B
-from ovms_gui.app import MainWindow, STYLE
+from ovms_gui import backend as B, engines as E
+from ovms_gui.app import MainWindow, STYLE, Tray
 from ovms_gui.config import Settings, set_autostart, autostart_enabled
 
 app = QApplication([])
@@ -22,46 +38,101 @@ def wait(cond, ms=8000, what=""):
         if cond(): return
     raise AssertionError("timeout: " + what)
 
-os.chmod(Path(__file__).parent / "fake_ovms.py", 0o755)
+# ---------------------------------------------------------------- logique pure
+assert E.parse_sha256("9ae385feabd842d28ceadd65745503f9805d50cf43123cea40baa7a4d3cfb733  ovms_ubuntu26.tar.gz\n")[:6] == "9ae385"
+try: E.parse_sha256("<html>"); raise SystemExit("sha illisible accepté")
+except ValueError: pass
+assert E.parse_devices("[..][modelmanager.cpp:238] Available devices for Open VINO: CPU, GPU, NPU") == {"CPU", "GPU", "NPU"}
+assert E.parse_devices("Available devices: CPU GPU.0") == {"CPU", "GPU"}
+assert E.parse_devices("Started REST server") is None
+tree = {"name": "production", "children": [{"name": "repositories", "children": [{"name": "openvino_model_server", "children": [
+    {"name": "packages", "children": [{"name": "weekly", "children": [
+        {"name": "2027.0.0.497e7953c", "last modified": "2026-12-04 14:13", "children": [{"name": "ovms_ubuntu26.tar.gz"}, {"name": "ovms_ubuntu26.tar.gz.sha256"}]},
+        {"name": "latest", "last modified": "2026-12-04 14:13", "children": [{"name": "ovms_ubuntu26.tar.gz"}, {"name": "ovms_ubuntu26.tar.gz.sha256"}]},
+        {"name": "2026.4.0.103456a0", "last modified": "2026-08-13 11:16", "children": [{"name": "ovms_ubuntu24_2026.4.0_python_on.tar.gz"}]},
+        {"name": "2026.5.0.c60cac3f5", "last modified": "2026-11-25 22:57", "children": [{"name": "ovms_ubuntu26.tar.gz"}, {"name": "ovms_ubuntu26.tar.gz.sha256"}]}]}]}]}]}]}
+assert [b.name for b in E.weekly_builds(tree)] == ["2027.0.0.497e7953c", "2026.5.0.c60cac3f5"]
+assert E.weekly_builds(tree)[0].version == "2027.0.0"
+rel = [{"tag_name": "v2026.5.1", "published_at": "2026-12-09T10:00:00Z", "assets": [{"name": "ovms_ubuntu26.tar.gz"}, {"name": "ovms_ubuntu26.tar.gz.sha256"}]},
+       {"tag_name": "v2026.6.0-rc1", "prerelease": True, "assets": [{"name": "ovms_ubuntu26.tar.gz"}, {"name": "ovms_ubuntu26.tar.gz.sha256"}]}]
+r = E.releases(rel); assert [b.name for b in r] == ["v2026.5.1"] and r[0].version == "2026.5.1"
+assert r[0].url.endswith("/download/v2026.5.1/ovms_ubuntu26.tar.gz")
+assert E.build_from_text(" 2027.0.0.497e7953c ").channel == "weekly"
+try: E.build_from_text("latest; rm -rf ~"); raise SystemExit("version invalide acceptée")
+except ValueError: pass
+assert E.resolve("0123456789ab") is None and E.resolve("custom", "/nexiste/pas") is None
+assert Path(E.resolve("system")).resolve() == (HERE / "fake_ovms.py").resolve()
+assert B.parse_graph('node { calculator: "EmbeddingsCalculator"\n device: "NPU" }') == ("embeddings", "NPU")
+loop = tmp / "boucle"; (loop / "a").mkdir(parents=True); (loop / "a" / "f").write_bytes(b"z" * 10)
+(loop / "a" / "parent").symlink_to(loop)
+assert B.dir_size(loop) == 10                    # un lien vers un parent ne boucle pas
+
+# ------------------------------------------------------- migration des réglages
+cfgdir = tmp / "cfg" / "ovms-gui"; cfgdir.mkdir(parents=True)
+(cfgdir / "settings.json").write_text('{"ovms_bin": "/run/current-system/sw/bin/ovms", "rest_port": 18765}')
+s = Settings(); assert s["engine"] == "system" and s["rest_port"] == 18765
+(cfgdir / "settings.json").write_text('[1, 2]'); assert Settings()["engine"] == "system"
+(cfgdir / "settings.json").unlink()
+
 s = Settings()
-s["ovms_bin"] = str(Path(__file__).parent / "fake_ovms.py"); s["rest_port"] = 18765
+s["engine"] = "custom"; s["ovms_bin"] = str(HERE / "fake_ovms.py"); s["rest_port"] = 18765
 be = B.Backend(s)
 logs = []; be.log_line.connect(logs.append)
 w = MainWindow(be); w.show()
+wait(lambda: be.has_probed, what="probe")
 
 assert be.supports("idle_unload_timeout_seconds") and "FAKE" in be.version()
 assert "--idle_unload_timeout_seconds" in be.server_args() and "127.0.0.1" in be.server_args()
+assert str(E.cache_dir("custom")) in be.server_args()
 
-# pull -> activé automatiquement
-prog = []; be.pull_progress.connect(prog.append)
-w.models.source.setText("OpenVINO/Qwen3-test-ov"); w.models.on_pull_clicked()
-assert w.models.progress_label.text() == "Connexion…"
+# ---------------------------------------------------------------- téléchargement
+cat, banner = w.models.catalog, w.models.banner
+cat.source.setText("OpenVINO/Qwen3-test-ov"); cat.on_pull_clicked()
+assert banner.detail.text() == "Connexion…" and not banner.isHidden() and cat.pull_btn.text() == "Annuler"
 wait(lambda: not be.pulling(), what="pull")
+assert "Terminé" in banner.detail.text()
 from ovms_gui.models_page import repo_total_size
 info = {"siblings": [{"rfilename": "a.Q4_K_M.gguf", "size": 10}, {"rfilename": "a.Q8_0.gguf", "size": 99}, {"rfilename": "README.md", "size": 1}]}
 assert repo_total_size(info) == 110 and repo_total_size(info, "a.Q4_K_M.gguf") == 11
-w.models._pull_total = 4096; w.models._on_pull_progress(2048); assert w.models.progress.value() == 500
+banner.total = 4096; banner.on_progress(2048); assert banner.bar.value() == 500
 log = (tmp / "data/ovms-gui/logs/ovms-gui.log").read_text(); assert "[pull] $" in log and "downloading 3/3" in log
 ms = be.local_models(); assert [m.name for m in ms] == ["OpenVINO/Qwen3-test-ov"], ms
 assert ms[0].enabled and ms[0].task == "text_generation" and ms[0].size >= 2048
-assert w.models.table.rowCount() == 1 and w.chat.model_box.currentText() == "OpenVINO/Qwen3-test-ov"
-# pull en échec
-w.models.source.setText("x/inexistant"); w.models.on_pull_clicked()
-wait(lambda: not be.pulling()); assert "Échec" in w.models.log.toPlainText()
-assert "Échec" in w.models.progress_label.text()
-assert w.models.pull_btn.text() == "Télécharger"
+assert w.models.installed.table.rowCount() == 1 and w.chat.model_box.currentText() == "OpenVINO/Qwen3-test-ov"
+# GGUF décoché : un ancien nom de fichier ne part pas avec un modèle OpenVINO
+cat.gguf_file.addItem("vieux.Q4_K_M.gguf")
+# échec, puis annulation (statuts distincts)
+statuses = []; be.pull_finished.connect(lambda st, _n: statuses.append(st))
+cat.source.setText("x/inexistant"); cat.on_pull_clicked()
+wait(lambda: not be.pulling()); assert "Échec" in banner.log.toPlainText() and "Échec" in banner.detail.text()
+assert "--gguf_filename" not in banner.log.toPlainText()
+assert cat.pull_btn.text() == "Télécharger" and statuses == [B.PULL_FAILED]
+cat.source.setText("OpenVINO/Autre-ov"); cat.on_pull_clicked(); QTest.qWait(100); cat.on_pull_clicked()
+wait(lambda: not be.pulling()); assert statuses[-1] == B.PULL_CANCELLED and "Annulé" in banner.detail.text(), statuses
+import shutil; shutil.rmtree(s.repo / "OpenVINO/Autre-ov")   # gardé pour reprise, retiré ici
 
-# chat serveur arrêté -> démarrage automatique puis réponse en streaming
+# --------------------------------------------------------------------- discussion
 assert be.state == B.STOPPED
 w.chat.input.setPlainText("salut"); w.chat.on_send_clicked()
 wait(lambda: be.state == B.RUNNING, what="server start")
 wait(lambda: len(w.chat.messages) == 2, what="chat answer")
 assert w.chat.messages[1]["content"] == "**Bonjour** — vous avez dit : salut", w.chat.messages
 assert w.chat.send_btn.text() == "Envoyer"
+wait(lambda: be.devices == {"CPU"}, what="devices")     # ligne témoin recollée
+assert any("Available devices for Open VINO: CPU" in l for l in logs)
 wait(lambda: be.served == {"OpenVINO/Qwen3-test-ov"}, what="served")
-w.models.refresh(); assert w.models.table.item(0, 4).text() == "Servi"
+w.models.refresh(); assert w.models.installed.table.item(0, 4).text() == "● Servi"
+# annulation avant le premier jeton : la question est retirée, les rôles alternent toujours
+w.chat.input.setPlainText("question annulée"); w.chat.on_send_clicked(); w.chat.stop()
+wait(lambda: w.chat.reply is None and w.chat.bubble is None, what="cancel")
+assert [m["role"] for m in w.chat.messages] == ["user", "assistant"], w.chat.messages
+# le serveur s'arrête pendant l'attente : la discussion se débloque
+be.stop(); wait(lambda: be.state == B.STOPPED, what="stop")
+w.chat.input.setPlainText("encore"); w.chat.on_send_clicked(); be.stop()
+wait(lambda: w.chat.bubble is None and w.chat.send_btn.text() == "Envoyer", what="unblock")
+be.start(); wait(lambda: be.state == B.RUNNING)
 
-# device, désactivation, suppression
+# ------------------------------------------------------ périphérique, désactivation
 ok, out = be.set_device("OpenVINO/Qwen3-test-ov", "GPU"); assert ok, out
 assert be.local_models()[0].device == "GPU"
 # Le changement de périphérique garde les réglages du graphe (parseurs…) et s'applique
@@ -72,13 +143,14 @@ g.write_text('node { calculator: "HttpLLMCalculator"\n node_options: { [x.y]: {\
 ok, out = be.set_device("OpenVINO/Qwen3-test-ov", "CPU"); assert ok, out
 assert be.local_models()[0].device == "CPU", g.read_text()
 assert B.graph_options(g.parent) == {"tool_parser": "hermes3"}, g.read_text()
+ok, out = be.set_device("OpenVINO/Qwen3-test-ov", ""); assert ok, out          # Automatique
 ok, _ = be.disable("OpenVINO/Qwen3-test-ov"); assert ok and not be.local_models()[0].enabled
 assert w.chat.model_box.count() == 0
 ok, out = be.delete("OpenVINO/Qwen3-test-ov"); assert ok, out
 assert be.local_models() == [] and not (s.repo / "OpenVINO").exists()
 assert be.delete("../..")[0] is False
 
-# import de modèles déjà présents : liens, graphe propre, source intacte
+# ------------------------------- import de modèles déjà présents : liens, source intacte
 src = tmp / "systeme"
 llm = src / "OpenVINO" / "Llm-int4-ov"; llm.mkdir(parents=True)
 (llm / "openvino_model.xml").write_text("<net/>"); (llm / "openvino_model.bin").write_bytes(b"y" * 4096)
@@ -100,7 +172,7 @@ assert dlg.table.cellWidget(1, 4).currentData() == "NPU"          # périphériq
 assert dlg.table.cellWidget(2, 3).currentData() == "embeddings"
 dlg.table.cellWidget(0, 4).setCurrentIndex(dlg.table.cellWidget(0, 4).findData("GPU"))
 dlg.table.item(0, 5).setText("--reasoning_parser qwen3")
-assert w.models.import_from(src, dlg) == []
+assert w.models.installed.import_from(src, dlg) == []
 ms = {m.name: m for m in be.local_models()}
 assert set(ms) == {"OpenVINO/asr-ov", "OpenVINO/Llm-int4-ov", "microsoft/emb-int8-ov"}, ms
 assert all(m.linked and m.enabled for m in ms.values())
@@ -108,34 +180,110 @@ assert ms["OpenVINO/Llm-int4-ov"].device == "GPU" and ms["OpenVINO/Llm-int4-ov"]
 assert ms["microsoft/emb-int8-ov"].task == "embeddings"
 assert ms["OpenVINO/asr-ov"].task == "speech2text" and ms["OpenVINO/asr-ov"].device == "NPU"
 assert not (s.repo / "OpenVINO/asr-ov/graph.pbtxt").is_symlink()   # copie : la source reste intacte
-assert w.models.table.rowCount() == 3 and "(lié)" in w.models.table.item(1, 3).text()
+assert w.models.installed.table.rowCount() == 3 and "(lié)" in w.models.installed.table.item(1, 3).text()
 assert "OpenVINO/Llm-int4-ov" in be.chat_models() and "microsoft/emb-int8-ov" not in be.chat_models()
-# déjà importé, nom invalide, option refusée par ovms : erreur propre, rien ne reste
+# déjà importé, nom invalide, guillemets invalides, option refusée par ovms : erreur propre
 assert be.import_local(llm, "OpenVINO/Llm-int4-ov", "text_generation")[0] is False
 assert be.import_local(llm, "../x", "text_generation")[0] is False
+assert be.import_local(llm, "autre/Llm", "text_generation", "CPU", '--x "ouvert')[0] is False
 ok, out = be.import_local(llm, "autre/Llm", "text_generation", "CPU", "--bad_option")
 assert not ok and "bad_option" in out and not (s.repo / "autre").exists()
-# changer de périphérique réécrit le graphe du dépôt, pas celui de la source
+# changer de périphérique garde la tâche et réécrit le graphe du dépôt, pas celui de la source
 ok, out = be.set_device("OpenVINO/asr-ov", "CPU"); assert ok, out
+assert "S2tCalculator" in (s.repo / "OpenVINO/asr-ov/graph.pbtxt").read_text()
 assert "NPU" in (asr / "graph.pbtxt").read_text()
-# retirer un modèle importé ne supprime que les liens
 for n in list(ms): assert be.delete(n)[0]
 assert be.local_models() == [] and sorted(p.name for p in llm.iterdir()) == avant
 assert (llm / "openvino_model.bin").stat().st_size == 4096 and (asr / "graph.pbtxt").exists()
 
-# erreur HTTP côté chat
-w.chat.model_box.addItem("casse"); w.chat.input.setPlainText("x"); w.chat.on_send_clicked()
+# --------------------------------------------------------- erreur HTTP côté chat
+w.chat.model_box.addItem("casse"); w.chat.model_box.setCurrentText("casse")
+w.chat.input.setPlainText("x"); w.chat.on_send_clicked(); bubble = w.chat.bubble
 wait(lambda: w.chat.reply is None and w.chat.bubble is None, what="chat error")
 assert len(w.chat.messages) == 2, w.chat.messages
+assert "Mediapipe graph definition" in bubble.meta.text() and "{" not in bubble.meta.text()
 
-# réglages : changement de port -> redémarrage
-w.settings_page.port.setValue(18766); w.settings_page.save()
+# ------------------------------------------- réglages : redémarrage sur demande seulement
+sp = w.settings_page
+assert not sp.save_btn.isEnabled()
+sp.port.setValue(18766); assert sp.save_btn.isEnabled(); sp.save()
+assert "18765" in be.last_command and sp.restart_btn.isVisibleTo(sp)      # pas de redémarrage d'office
+sp.restart()
 wait(lambda: be.state == B.RUNNING and "18766" in be.last_command, what="restart")
 set_autostart(True, "ovms-gui"); assert autostart_enabled(); set_autostart(False, "")
+assert oct((tmp / "cfg/ovms-gui/settings.json").stat().st_mode)[-3:] == "600"
+s["extra_args"] = '--x "ouvert'; be.stop(); wait(lambda: be.state == B.STOPPED)
+be.start(); assert be.state == B.ERROR and "invalides" in logs[-1]; s["extra_args"] = ""
 
-# plantage -> état erreur ; arrêt propre -> arrêté
+# ---------------------------------- plantage -> erreur, qui reste ; port occupé -> erreur
+be.start(); wait(lambda: be.state == B.RUNNING)
 os.kill(be.proc.processId(), 9); wait(lambda: be.state == B.ERROR, what="crash")
+be.poll(); QTest.qWait(1500); app.processEvents(); assert be.state == B.ERROR    # ne s'efface pas
+blocker = ThreadingHTTPServer(("127.0.0.1", 18767), SimpleHTTPRequestHandler)
+s["rest_port"] = 18767; be.start(); assert be.state == B.ERROR and "occupé" in logs[-1]
+blocker.server_close(); s["rest_port"] = 18766
+# moteur choisi absent : erreur, jamais de repli sur l'ovms du PATH
+s["ovms_bin"] = "/nexiste/pas"; be.start(); assert be.state == B.ERROR and "introuvable" in logs[-1]
+s["ovms_bin"] = str(HERE / "fake_ovms.py")
 be.start(); wait(lambda: be.state == B.RUNNING)
 be.stop(); wait(lambda: be.state == B.STOPPED, what="stop")
-assert oct((tmp / "cfg/ovms-gui/settings.json").stat().st_mode)[-3:] == "600"
-w.grab().save(str(tmp / "win.png")); print("TOUT EST OK", tmp)
+
+# ------------------------------------------------------------------ moteurs
+sha_dir = tmp / "weekly" / "2027.0.0.497e7953c"; sha_dir.mkdir(parents=True)
+(sha_dir / "ovms_ubuntu26.tar.gz.sha256").write_text("ab" * 32 + "  ovms_ubuntu26.tar.gz\n")
+casse = tmp / "weekly" / "2026.9.0.badbadbad"; casse.mkdir(parents=True)
+(casse / "ovms_ubuntu26.tar.gz.sha256").write_text("cd" * 32 + "\n")
+srv = ThreadingHTTPServer(("127.0.0.1", 0), partial(SimpleHTTPRequestHandler, directory=str(tmp / "weekly")))
+threading.Thread(target=srv.serve_forever, daemon=True).start()
+E.WEEKLY_BASE = f"http://127.0.0.1:{srv.server_port}/"
+ep = w.engine
+ep._catalog_loaded = True                       # pas de requête réseau pendant le test
+assert E.builder_available()
+results = []; ep.installer.finished.connect(lambda ok, msg: results.append((ok, msg)))
+ep.installer.install(E.Build("weekly", "2027.0.0.497e7953c"))
+wait(lambda: results, ms=20000, what="install")
+assert results[-1][0], results
+eng = E.installed(); assert [e.id for e in eng] == ["ab" * 6] and eng[0].devices == ["CPU"], eng
+assert "FAKE" in eng[0].version and s["engine"] == "custom"          # installé, pas activé
+# même empreinte : déjà installé
+ep.installer.install(E.Build("weekly", "2027.0.0.497e7953c")); wait(lambda: len(results) == 2, ms=10000)
+assert not results[-1][0] and "déjà" in results[-1][1] and E.installed()
+# témoin : un moteur qui voit moins que le système est refusé, et rien ne reste
+os.environ["OVMS_FAKE_DEVICES"] = "CPU, NPU"
+E.WEEKLY_BASE = f"http://127.0.0.1:{srv.server_port}/"
+ep.installer.install(E.Build("weekly", "2026.9.0.badbadbad")); wait(lambda: len(results) == 3, ms=20000)
+assert not results[-1][0] and "NPU" in results[-1][1], results[-1]
+assert [e.id for e in E.installed()] == ["ab" * 6] and not (E.ENGINES_DIR / ("cd" * 6)).exists()
+os.environ["OVMS_FAKE_DEVICES"] = "CPU"
+# bascule explicite, retour au précédent, retour au système
+ep.switch(eng[0].id); assert s["engine"] == eng[0].id and s["previous_engine"] == "custom"
+assert be.ovms == str(eng[0].binary)
+be.start(); wait(lambda: be.state == B.RUNNING); assert str(E.cache_dir(eng[0].id)) in be.last_command
+ep.switch(engines_prev := s["previous_engine"]); assert s["engine"] == engines_prev == "custom"
+wait(lambda: be.state == B.RUNNING and str(HERE / "fake_ovms.py") in be.last_command, what="switch restart")
+ep.switch("system"); assert s["engine"] == "system"
+wait(lambda: be.state == B.RUNNING and str(fakebin / "ovms") in be.last_command, what="system restart")
+be.stop(); wait(lambda: be.state == B.STOPPED)
+# essai des modèles avec le moteur installé
+ok, _ = be.import_local(llm, "OpenVINO/Llm-int4-ov", "text_generation"); assert ok
+trial = []
+from ovms_gui.engine_installer import ModelTrial
+t = ModelTrial(be, str(eng[0].binary), E.cache_dir(eng[0].id)); t.finished.connect(lambda r, m: trial.append((r, m)))
+wait(lambda: trial, ms=20000, what="trial"); assert trial[0] == ({"OpenVINO/Llm-int4-ov": "ok"}, ""), trial
+E.remove(eng[0].id); assert E.installed() == []
+srv.shutdown()
+
+# -------------------------------------------- barre système (offscreen n'en a pas)
+tray = Tray(be, w); tray.on_state(B.ERROR); assert "Erreur" in tray.status_action.text()
+tray.fill_models(); assert [a.text() for a in tray.models_menu.actions()] == ["OpenVINO/Llm-int4-ov"]
+
+# pilotage à distance sans instance : réponse immédiate, l'application ne se lance pas
+import subprocess
+r = subprocess.run([sys.executable, "-m", "ovms_gui", "--status"], cwd=HERE.parent,
+                   capture_output=True, text=True, timeout=30, env={**os.environ, "XDG_RUNTIME_DIR": str(tmp)})
+assert r.stdout.strip() == "stopped", (r.stdout, r.stderr)
+
+w.grab().save(str(tmp / "win.png"))
+for i in range(5):
+    w.nav.setCurrentRow(i); app.processEvents(); w.grab().save(str(tmp / f"page{i + 1}.png"))
+print("TOUT EST OK", tmp)
