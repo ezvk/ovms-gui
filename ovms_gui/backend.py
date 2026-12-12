@@ -279,7 +279,8 @@ class Backend(QObject):
     probed = Signal()                      # premier sondage du port terminé
     pull_log = Signal(str)
     pull_finished = Signal(str, str)       # PULL_*, nom du modèle
-    pull_progress = Signal(int)            # octets déjà présents sur le disque
+    # object, pas int : Signal(int) est un entier 32 bits, débordé au-delà de 2 Go (vu le 2026-12-12).
+    pull_progress = Signal(object)         # octets déjà présents sur le disque
 
     def __init__(self, settings: Settings, parent: QObject | None = None) -> None:
         super().__init__(parent)

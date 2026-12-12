@@ -116,6 +116,10 @@ assert hidden == 3 and sorted(ch) == [("Q-Q8_0.gguf", 50, 1),
 assert repo_total_size(uns, "UD-Q4_K_S/Q-UD-Q4_K_S-00001-of-00002.gguf") == 343
 assert repo_total_size(uns, "Q-Q8_0.gguf") == 51
 banner.total = 4096; banner.on_progress(2048); assert banner.bar.value() == 500
+# au-delà de 2 Go : le signal ne doit pas déborder (Signal(int) = 32 bits, vu avec 18 Go)
+got = []; be.pull_progress.connect(got.append); be.pull_progress.emit(18_606_182_400)
+assert got == [18_606_182_400]; be.pull_progress.disconnect(got.append)
+banner.total = 18_658_096_192; banner.on_progress(18_606_182_400); assert banner.bar.value() == 997
 log = (tmp / "data/ovms-gui/logs/ovms-gui.log").read_text(); assert "[pull] $" in log and "downloading 3/3" in log
 ms = be.local_models(); assert [m.name for m in ms] == ["OpenVINO/Qwen3-test-ov"], ms
 assert ms[0].enabled and ms[0].task == "text_generation" and ms[0].size >= 2048
