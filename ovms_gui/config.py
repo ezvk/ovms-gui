@@ -37,6 +37,7 @@ DEFAULTS: dict = {
     "hf_endpoint": "",
     "extra_args": "",
     "system_prompt": "",
+    "theme": "system",                   # system (comme le bureau) / light / dark
 }
 
 # Réglages lus par le processus serveur : les changer demande un redémarrage.

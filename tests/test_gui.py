@@ -295,4 +295,15 @@ assert r.stdout.strip() == "stopped", (r.stdout, r.stderr)
 w.grab().save(str(tmp / "win.png"))
 for i in range(5):
     w.nav.setCurrentRow(i); app.processEvents(); w.grab().save(str(tmp / f"page{i + 1}.png"))
+# thème : bascule sombre -> clair -> sombre, lue sur la palette réelle
+from PySide6.QtGui import QPalette
+from ovms_gui.theme import Theme
+th = Theme(app, "dark"); app.processEvents()
+assert app.palette().color(QPalette.Window).lightness() < 80
+th.set_choice("light"); app.processEvents()
+assert app.palette().color(QPalette.Window).lightness() > 180
+th.set_choice("dark"); app.processEvents()
+assert app.palette().color(QPalette.Window).lightness() < 80
+for i in range(5):
+    w.nav.setCurrentRow(i); app.processEvents(); w.grab().save(str(tmp / f"sombre{i + 1}.png"))
 print("TOUT EST OK", tmp)

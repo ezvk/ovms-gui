@@ -22,6 +22,7 @@ from .chat import ChatPage
 from .config import Settings
 from .engine_page import EnginePage
 from .icons import STATE_COLORS, STATE_SYMBOLS, app_icon
+from .theme import Theme
 from .models_page import ModelsPage
 from .pages import LogPage, SettingsPage
 
@@ -325,6 +326,7 @@ def main(argv: list[str] | None = None) -> int:
     ipc.listen(socket_name)
 
     settings = Settings()
+    app.ovms_theme = Theme(app, settings["theme"])
     backend = Backend(settings)
     window = MainWindow(backend)
 

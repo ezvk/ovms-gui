@@ -6,11 +6,11 @@ from pathlib import Path
 
 from PySide6.QtCore import QTimer, QUrl
 from PySide6.QtGui import QDesktopServices, QFontDatabase, QGuiApplication
-from PySide6.QtWidgets import (QCheckBox, QComboBox, QFileDialog, QFormLayout, QGroupBox,
+from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QFileDialog, QFormLayout, QGroupBox,
                                QHBoxLayout, QLabel, QLineEdit, QPlainTextEdit, QPushButton,
                                QScrollArea, QSpinBox, QToolButton, QVBoxLayout, QWidget)
 
-from . import config
+from . import config, theme
 from .backend import DEVICES, EXTERNAL, Backend
 
 
@@ -171,6 +171,14 @@ class SettingsPage(QWidget):
         session.addWidget(self.start_server)
         session.addWidget(self.autostart)
 
+        # -- apparence
+        self.theme = QComboBox()
+        for label, value in theme.CHOICES:
+            self.theme.addItem(label, value)
+        self.theme.setCurrentIndex(max(0, self.theme.findData(s["theme"])))
+        look = QFormLayout()
+        look.addRow("Thème", self.theme)
+
         # -- avancé
         self.log_level = QComboBox()
         self.log_level.addItems(["INFO", "DEBUG", "ERROR"])
@@ -184,8 +192,8 @@ class SettingsPage(QWidget):
         inner = QWidget()
         col = QVBoxLayout(inner)
         for title, layout in (("Réseau et API", net), ("Modèles et performances", perf),
-                              ("Hugging Face", hf), ("Discussion", chat), ("Session", session),
-                              ("Avancé", adv)):
+                              ("Hugging Face", hf), ("Discussion", chat), ("Apparence", look),
+                              ("Session", session), ("Avancé", adv)):
             box = QGroupBox(title)
             box.setLayout(layout)
             col.addWidget(box)
@@ -217,7 +225,7 @@ class SettingsPage(QWidget):
             w.textChanged.connect(self._modified)
         for w in (self.expose, self.cache, self.start_server, self.autostart):
             w.toggled.connect(self._modified)
-        for w in (self.device, self.log_level):
+        for w in (self.device, self.log_level, self.theme):
             w.currentIndexChanged.connect(self._modified)
         self.system.textChanged.connect(self._modified)
         backend.state_changed.connect(self._on_state)
@@ -263,7 +271,11 @@ class SettingsPage(QWidget):
         s["hf_endpoint"] = self.hf_endpoint.text().strip()
         s["system_prompt"] = self.system.toPlainText().strip()
         s["start_server_on_launch"] = self.start_server.isChecked()
+        s["theme"] = self.theme.currentData()
         s.save()
+        app_theme = getattr(QApplication.instance(), "ovms_theme", None)
+        if app_theme is not None:
+            app_theme.set_choice(s["theme"])
         config.set_autostart(self.autostart.isChecked(), config.launch_command())
         self.save_btn.setEnabled(False)
         if before["model_repo"] != s["model_repo"]:
