@@ -132,12 +132,15 @@ class SettingsPage(QWidget):
         self.idle_note.hide()
         self.cache = QCheckBox("Cache de compilation (rechargements plus rapides ; un cache par moteur)")
         self.cache.setChecked(bool(s["use_cache"]))
+        self.metrics = QCheckBox("Métriques d'OVMS (/metrics) : débits, TTFT, cache KV dans le Moniteur")
+        self.metrics.setChecked(bool(s["metrics"]))
         perf = QFormLayout()
         perf.addRow("Dossier des modèles", repo_row)
         perf.addRow("Périphérique par défaut", self.device)
         perf.addRow("Décharger après inactivité", self.idle)
         perf.addRow("", self.idle_note)
         perf.addRow("", self.cache)
+        perf.addRow("", self.metrics)
 
         # -- Hugging Face
         self.hf_token = QLineEdit(s["hf_token"])
@@ -223,7 +226,7 @@ class SettingsPage(QWidget):
             w.valueChanged.connect(self._modified)
         for w in (self.repo, self.hf_token, self.hf_endpoint, self.extra):
             w.textChanged.connect(self._modified)
-        for w in (self.expose, self.cache, self.start_server, self.autostart):
+        for w in (self.expose, self.cache, self.metrics, self.start_server, self.autostart):
             w.toggled.connect(self._modified)
         for w in (self.device, self.log_level, self.theme):
             w.currentIndexChanged.connect(self._modified)
@@ -265,6 +268,7 @@ class SettingsPage(QWidget):
         s["default_device"] = self.device.currentData()
         s["idle_unload_seconds"] = self.idle.value()
         s["use_cache"] = self.cache.isChecked()
+        s["metrics"] = self.metrics.isChecked()
         s["log_level"] = self.log_level.currentText()
         s["extra_args"] = self.extra.text().strip()
         s["hf_token"] = self.hf_token.text().strip()

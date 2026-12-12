@@ -24,6 +24,7 @@ from .engine_page import EnginePage
 from .icons import STATE_COLORS, STATE_SYMBOLS, app_icon
 from .theme import Theme
 from .models_page import ModelsPage
+from .monitor_page import MonitorPage
 from .pages import LogPage, SettingsPage
 
 STYLE = """
@@ -32,6 +33,7 @@ QFrame#user QLabel { color: palette(highlighted-text); }
 QFrame#assistant { background: palette(alternate-base); border-radius: 10px; }
 QLabel#think { color: palette(placeholder-text); font-style: italic; }
 QLabel#meta { color: palette(placeholder-text); }
+QFrame#tile { background: palette(alternate-base); border-radius: 8px; }
 QLabel#banner { background: palette(alternate-base); border-left: 3px solid #e8a33d; padding: 6px; }
 QListWidget#nav { border: none; background: transparent; }
 QListWidget#nav::item { padding-left: 8px; border-radius: 6px; }
@@ -39,7 +41,7 @@ QListWidget#nav::item:selected { background: palette(highlight); color: palette(
 QFrame#side { border-right: 1px solid palette(mid); }
 """
 
-PAGES = ["Discussion", "Modèles", "Moteur", "Journal", "Réglages"]
+PAGES = ["Discussion", "Modèles", "Moteur", "Moniteur", "Journal", "Réglages"]
 
 
 class MainWindow(QMainWindow):
@@ -54,13 +56,14 @@ class MainWindow(QMainWindow):
         self.chat = ChatPage(backend)
         self.models = ModelsPage(backend)
         self.engine = EnginePage(backend)
+        self.monitor = MonitorPage(backend)
         self.server = LogPage(backend)
         self.settings_page = SettingsPage(backend)
         self.stack = QStackedWidget()
         self.nav = QListWidget()
         self.nav.setObjectName("nav")
         self.nav.setAccessibleName("Navigation")
-        for i, (name, page) in enumerate(zip(PAGES, (self.chat, self.models, self.engine,
+        for i, (name, page) in enumerate(zip(PAGES, (self.chat, self.models, self.engine, self.monitor,
                                                      self.server, self.settings_page))):
             self.stack.addWidget(page)
             self.nav.addItem(f"{name}")

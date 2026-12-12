@@ -38,11 +38,12 @@ DEFAULTS: dict = {
     "extra_args": "",
     "system_prompt": "",
     "theme": "system",                   # system (comme le bureau) / light / dark
+    "metrics": True,                     # /metrics d'OVMS, lu par le moniteur
 }
 
 # Réglages lus par le processus serveur : les changer demande un redémarrage.
 SERVER_KEYS = ("engine", "ovms_bin", "model_repo", "rest_port", "expose_network",
-               "idle_unload_seconds", "use_cache", "log_level", "extra_args")
+               "idle_unload_seconds", "use_cache", "log_level", "extra_args", "metrics")
 
 
 class Settings:

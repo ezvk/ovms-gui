@@ -26,7 +26,7 @@ from PySide6.QtTest import QTest
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QApplication, QListWidgetItem
 from ovms_gui import backend as B, engines as E
-from ovms_gui.app import MainWindow, STYLE, Tray
+from ovms_gui.app import MainWindow, PAGES, STYLE, Tray
 from ovms_gui.config import Settings, set_autostart, autostart_enabled
 
 app = QApplication([])
@@ -134,7 +134,8 @@ assert "--gguf_filename" not in banner.log.toPlainText()
 assert cat.pull_btn.text() == "Télécharger" and statuses == [B.PULL_FAILED]
 cat.source.setText("OpenVINO/Autre-ov"); cat.on_pull_clicked(); QTest.qWait(100); cat.on_pull_clicked()
 wait(lambda: not be.pulling()); assert statuses[-1] == B.PULL_CANCELLED and "Annulé" in banner.detail.text(), statuses
-import shutil; shutil.rmtree(s.repo / "OpenVINO/Autre-ov")   # gardé pour reprise, retiré ici
+# gardé pour reprise s il a eu le temps d être créé (annulé à 100 ms : pas toujours), retiré ici
+import shutil; shutil.rmtree(s.repo / "OpenVINO/Autre-ov", ignore_errors=True)
 
 # --------------------------------------------------------------------- discussion
 assert be.state == B.STOPPED
@@ -442,6 +443,79 @@ th.set_choice("light"); app.processEvents()
 assert app.palette().color(QPalette.Window).lightness() > 180
 th.set_choice("dark"); app.processEvents()
 assert app.palette().color(QPalette.Window).lightness() < 80
-for i in range(5):
+for i in range(w.nav.count()):
     w.nav.setCurrentRow(i); app.processEvents(); w.grab().save(str(tmp / f"sombre{i + 1}.png"))
+
+# -------------------------------------------- moniteur : mesures sur une fausse arborescence
+from ovms_gui import sampler as S
+root = tmp / "racine"
+def put(rel, text):
+    p = root / rel; p.parent.mkdir(parents=True, exist_ok=True); p.write_text(text)
+def machine(jiffies, idle, busy_us, ovms_ticks, cycles, total):
+    put("proc/stat", f"cpu  {jiffies - idle} 0 0 {idle} 0 0 0 0 0 0\ncpu0 1 2 3 4\n")
+    put("proc/meminfo", "MemTotal: 1000 kB\nMemAvailable: 250 kB\nSwapTotal: 100 kB\nSwapFree: 100 kB\n")
+    put("proc/4242/stat", "4242 (ovms (x)) S " + " ".join(["0"] * 10) + f" {ovms_ticks} 0 0 0\n")
+    put("proc/4242/status", "Name: ovms\nVmRSS:\t  2048 kB\n")
+    put("proc/4242/fdinfo/7", f"pos: 0\ndrm-driver:\txe\ndrm-client-id:\t9\ndrm-total-system:\t1024 KiB\n"
+        f"drm-total-gtt:\t1 MiB\ndrm-cycles-ccs:\t{cycles}\ndrm-total-cycles-ccs:\t{total}\n"
+        f"drm-cycles-rcs:\t0\ndrm-total-cycles-rcs:\t{total}\n")
+    put("proc/4242/fdinfo/8", "drm-driver:\txe\ndrm-client-id:\t9\ndrm-total-system:\t1024 KiB\n")  # même client
+    put("proc/4242/fdinfo/6", "drm-driver:\tintel_vpu\ndrm-client-id:\t3\ndrm-total-memory:\t0\n")
+    put("sys/class/accel/accel0/device/npu_busy_time_us", str(busy_us))
+    put("sys/class/accel/accel0/device/npu_current_frequency_mhz", "1500")
+    put("sys/class/accel/accel0/device/npu_max_frequency_mhz", "2050")
+    put("sys/class/accel/accel0/device/npu_memory_utilization", "110841856")
+    put("sys/class/drm/card0/device/tile0/gt0/freq0/act_freq", "1800")
+    put("sys/class/drm/card0/device/tile0/gt0/freq0/max_freq", "2500")
+    put("sys/class/hwmon/hwmon7/name", "coretemp")
+    put("sys/class/hwmon/hwmon7/temp1_label", "Package id 0")
+    put("sys/class/hwmon/hwmon7/temp1_input", "68000")
+(root / "sys/bus/pci/drivers/xe").mkdir(parents=True, exist_ok=True)
+machine(1000, 1000, 0, 0, 0, 1000)
+(root / "sys/class/drm/card0/device/driver").symlink_to(root / "sys/bus/pci/drivers/xe")
+horloge = [100.0]
+sm = S.Sampler(root, clock=lambda: horloge[0]); sm.ticks = 100
+sm.sample(4242)
+machine(2000, 1250, 500_000, 50, 300, 1000 + 1000)   # 1 s plus tard
+horloge[0] += 1.0
+x = sm.sample(4242)
+assert round(x.cpu) == 75 and x.mem_used == 750 * 1024 and x.temp == 68.0, x
+assert round(x.npu) == 50 and x.npu_freq == 1500 and x.npu_memory == 110841856, x
+assert round(x.ovms_cpu) == 50 and x.ovms_rss == 2048 * 1024, x
+assert round(x.ovms_gpu) == 30 and x.ovms_gpu_engines["rcs"] == 0, x
+assert x.ovms_gpu_memory == 2 * 1024 * 1024 and x.ovms_npu_memory == 0, x   # client compté une fois
+assert x.gpu_freq == {"gt0": (1800, 2500)}, x.gpu_freq
+# métriques Prometheus -> débit par graphe
+rows = S.parse_prometheus('# HELP a\novms_llm_generated_tokens_total{name="m",node="n"} 100\n'
+                          'ovms_llm_ttft_milliseconds_sum{name="m",node="n"} 900\n'
+                          'ovms_llm_ttft_milliseconds_count{name="m",node="n"} 3\n'
+                          'ovms_graph_loaded{name="m"} 1\n')
+g, prev = S.graph_stats(rows, None, 0)
+assert g[0].name == "m" and g[0].gen_rate is None and g[0].ttft_ms == 300 and g[0].loaded
+rows2 = S.parse_prometheus(rows and 'ovms_llm_generated_tokens_total{name="m",node="n"} 150\n')
+g, _ = S.graph_stats(rows2, prev, 2.0)
+assert g[0].gen_rate == 25.0, g
+
+# -------------------------------------------- moniteur : page, /metrics du serveur
+w.nav.setCurrentRow(PAGES.index("Moniteur")); app.processEvents()
+mon = w.monitor
+be.start(); wait(lambda: be.state == B.RUNNING, what="serveur pour le moniteur")
+assert "--metrics_enable" in be.last_command and be.metrics_on
+mon.tick(); wait(lambda: mon.graphs, what="métriques")
+avant = sum(g.generated for g in mon.graphs)
+w.nav.setCurrentRow(PAGES.index("Discussion"))
+w.chat.input.setPlainText("compte"); w.chat.on_send_clicked()
+wait(lambda: w.chat.reply is None and w.chat.bubble is None, what="réponse")
+mon.tick(); wait(lambda: sum(g.generated for g in mon.graphs) == avant + 12, what="jetons comptés")
+assert any((g.gen_rate or 0) > 0 for g in mon.graphs) and mon.table.rowCount() == len(mon.graphs)
+assert mon.ovms.value.text() != "–"                      # processus du serveur mesuré
+# moteur qui refuse la liste : relance sans métriques, le serveur tourne quand même
+os.environ["OVMS_FAKE_REFUSE_METRICS"] = "1"
+journal = []; be.log_line.connect(journal.append)
+be.stop(); wait(lambda: be.state == B.STOPPED); be.start()
+wait(lambda: be.state == B.RUNNING and not be.metrics_on, what="relance sans métriques")
+assert any("Invalid name in metrics_list" in l for l in journal)        # refus vu
+assert any("relance sans métriques" in l for l in journal) and "--metrics_enable" not in be.last_command
+mon.tick(); assert "désactivées" in mon.note.text()
+del os.environ["OVMS_FAKE_REFUSE_METRICS"]
 print("TOUT EST OK", tmp)

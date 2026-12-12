@@ -8,7 +8,7 @@ a = sys.argv[1:]
 def opt(name, default=None):
     return a[a.index(name) + 1] if name in a else default
 
-HELP = "--rest_port --config_path --idle_unload_timeout_seconds --configure --pull --add_to_config --task --target_device --tool_parser --plugin_config"
+HELP = "--rest_port --config_path --idle_unload_timeout_seconds --configure --pull --add_to_config --task --target_device --tool_parser --plugin_config --metrics_enable --metrics_list"
 if "--help" in a: print(HELP); sys.exit(0)
 if "--version" in a: print("OpenVINO Model Server FAKE 2026.5"); sys.exit(0)
 
@@ -50,6 +50,12 @@ if "--add_to_config" in a or "--remove_from_config" in a:
     c["mediapipe_config_list"] = lst; Path(cfg).write_text(json.dumps(c)); sys.exit(0)
 
 cfg = opt("--config_path")
+# Moteur « ancien » : refuse la liste de métriques, comme OVMS (« Invalid name in metrics_list »).
+if "--metrics_list" in a and os.environ.get("OVMS_FAKE_REFUSE_METRICS"):
+    print("[modelmanager][error][metric_config.cpp:169] Metrics family name not supported: ovms_graph_loaded", flush=True)
+    print("[serving][error][servablemanagermodule.cpp:59] ovms::ModelManager::Start() Error: Invalid name in metrics_list", flush=True)
+    sys.exit(1)
+GENERATED = [0]
 # Ligne témoin, au format d'OVMS 2026.5 (modelmanager.cpp) ; coupée en deux écritures pour
 # vérifier que l'interface recolle les lignes. Un moteur « installé » lit sa propre variable.
 devices = os.environ.get("OVMS_FAKE_ENGINE_DEVICES" if "/engines/" in sys.argv[0] else "OVMS_FAKE_DEVICES", "CPU")
@@ -60,6 +66,22 @@ class H(BaseHTTPRequestHandler):
     def log_message(self, *x): pass
     def do_GET(self):
         names = [m["name"] for m in load(cfg).get("mediapipe_config_list", [])]
+        if self.path == "/metrics":
+            if "--metrics_enable" not in a:
+                self.send_response(404); self.send_header("Content-Length", "0"); self.end_headers(); return
+            lines = []
+            for n in names:
+                lab = f'name="{n}",node="LLMExecutor"'
+                lines += [f'ovms_llm_generated_tokens_total{{{lab}}} {GENERATED[0]}',
+                          f'ovms_llm_prompt_tokens_total{{{lab}}} {GENERATED[0] // 2}',
+                          f'ovms_llm_ttft_milliseconds_sum{{{lab}}} {250 * (GENERATED[0] // 12)}',
+                          f'ovms_llm_ttft_milliseconds_count{{{lab}}} {GENERATED[0] // 12}',
+                          f'ovms_kv_cache_utilization_percent{{{lab}}} 12.5',
+                          f'ovms_graph_loaded{{name="{n}"}} 1']
+            body = ("# HELP x\n# TYPE x counter\n" + "\n".join(lines) + "\n").encode()
+            self.send_response(200); self.send_header("Content-Type", "text/plain")
+            self.send_header("Content-Length", str(len(body))); self.end_headers(); self.wfile.write(body)
+            return
         body = json.dumps({"object": "list", "data": [{"id": n, "object": "model"} for n in names]}).encode()
         self.send_response(200); self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body))); self.end_headers(); self.wfile.write(body)
@@ -77,6 +99,7 @@ class H(BaseHTTPRequestHandler):
         for w in ["**Bonjour**", " — vous", " avez dit : ", last]:
             ev({"choices": [{"delta": {"content": w}}]}); time.sleep(0.05)
         ev({"choices": [], "usage": {"completion_tokens": 12}})
+        GENERATED[0] += 12
         self.wfile.write(b"data: [DONE]\n\n")
 print("[INFO] Started REST server at", opt("--rest_bind_address"), opt("--rest_port"), flush=True)
 ThreadingHTTPServer((opt("--rest_bind_address", "127.0.0.1"), int(opt("--rest_port"))), H).serve_forever()

@@ -17,7 +17,7 @@ from pathlib import Path
 from PySide6.QtCore import QObject, QProcess, QProcessEnvironment, QTimer, QUrl, Signal
 from PySide6.QtNetwork import QNetworkAccessManager, QNetworkReply, QNetworkRequest
 
-from . import engines
+from . import engines, sampler
 from .config import DATA_DIR, Settings
 
 STOPPED, STARTING, RUNNING, EXTERNAL, ERROR = "stopped", "starting", "running", "external", "error"
@@ -293,6 +293,9 @@ class Backend(QObject):
         self._help: dict[tuple[str, float], str] = {}
         self._stopping = False
         self._restart_pending = False
+        self.metrics_on = False
+        self._metrics_refused: set[str] = set()
+        self._metrics_retry = False
         self._gen = 0
         self._misses = 0
         self._size_cache: dict[str, tuple[float, int]] = {}
@@ -409,9 +412,18 @@ class Backend(QObject):
             cache = engines.cache_dir(s["engine"])
             cache.mkdir(parents=True, exist_ok=True)
             args += ["--cache_dir", str(cache)]
-        if s["extra_args"].strip():
-            args += shlex.split(s["extra_args"])
-        return args
+        extra = shlex.split(s["extra_args"]) if s["extra_args"].strip() else []
+        self.metrics_on = bool(s["metrics"] and "--metrics_enable" not in extra
+                               and (self.ovms or "") not in self._metrics_refused
+                               and self.supports("metrics_list"))
+        if self.metrics_on:
+            args += ["--metrics_enable", "--metrics_list", sampler.METRICS_LIST]
+        return args + extra
+
+    def server_pid(self) -> int | None:
+        """PID du serveur lancé par ovms-gui (None s'il n'en a pas lancé)."""
+        pid = self.proc.processId() if self.is_managed() else 0
+        return int(pid) or None
 
     def port_taken(self) -> bool:
         with socket.socket() as sock:
@@ -482,6 +494,10 @@ class Backend(QObject):
 
     def _server_line(self, line: str) -> None:
         self.log_line.emit(line)
+        if "Invalid name in metrics_list" in line and self.metrics_on:
+            # Moteur plus ancien que la liste : on relance sans métriques plutôt que sans serveur.
+            self._metrics_refused.add(self.ovms or "")
+            self._metrics_retry = True
         if "bytes_per_block != 0" in line:
             self.log_line.emit("[ovms-gui] ⚠ Ce GGUF contient un type de quantification que le lecteur "
                                "d'OpenVINO ne lit pas (NVFP4, IQ*, TQ*…) : prenez une autre "
@@ -511,6 +527,13 @@ class Backend(QObject):
 
     def _on_server_exit(self, code: int, status) -> None:
         self.served = set()
+        if self._metrics_retry and not self._stopping:
+            self._metrics_retry = False
+            self.log_line.emit("[ovms-gui] Ce moteur ne connaît pas toutes les métriques demandées : "
+                               "relance sans métriques (le moniteur n'aura pas les débits d'OVMS).")
+            self._set_state(STOPPED)
+            QTimer.singleShot(0, self.start)
+            return
         if self._stopping or self._restart_pending:
             self.log_line.emit("[ovms-gui] Serveur arrêté.")
             self._set_state(STOPPED)
