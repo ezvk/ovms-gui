@@ -294,6 +294,29 @@ wait(lambda: trial, ms=20000, what="trial"); assert trial[0] == ({"OpenVINO/Llm-
 E.remove(eng[0].id); assert E.installed() == []
 srv.shutdown()
 
+# -------------------------------------------- GGUF servi directement : périphérique et lecteur
+gd = be.settings.repo / "unsloth/Ink-GGUF"; gd.mkdir(parents=True)
+(gd / "Ink.gguf").write_bytes(b"GGUF")
+(gd / "graph.pbtxt").write_text('node { calculator: "HttpLLMCalculator"\n node_options: { [x.y]: {\n'
+                                 ' models_path: "./Ink.gguf",\n device: "GPU",\n'
+                                 " plugin_config: '{\"NUM_STREAMS\":\"1\"}',\n } } }")
+m = next(x for x in be.local_models() if x.name == "unsloth/Ink-GGUF")
+assert m.gguf == "Ink.gguf" and m.gguf_reader == ""
+ok, out = be.set_device("unsloth/Ink-GGUF", "GPU", "FRONTEND"); assert ok, out
+m = next(x for x in be.local_models() if x.name == "unsloth/Ink-GGUF")
+assert m.gguf == "Ink.gguf" and m.gguf_reader == "FRONTEND", (gd / "graph.pbtxt").read_text()
+assert "NUM_STREAMS" in (gd / "graph.pbtxt").read_text()          # même périphérique : gardé
+ok, out = be.set_device("unsloth/Ink-GGUF", "CPU"); assert ok, out    # autre périphérique
+g = (gd / "graph.pbtxt").read_text()
+assert '"./Ink.gguf"' in g and "FRONTEND" in g and "NUM_STREAMS" not in g, g
+assert "NUM_STREAMS" in out                                           # signalé
+ok, out = be.set_device("unsloth/Ink-GGUF", "CPU", ""); assert ok, out
+assert "plugin_config" not in (gd / "graph.pbtxt").read_text()
+logs = []; be.log_line.connect(logs.append)
+be._server_line('The default legacy GGUF reader failed to load this model. Try GGUF_READER="FRONTEND"')
+assert any("FRONTEND" in l and "Installés" in l for l in logs); be.log_line.disconnect(logs.append)
+assert be.delete("unsloth/Ink-GGUF")[0]
+
 # -------------------------------------------- aperçu de la taille avant téléchargement
 cat.gguf.setChecked(True); app.processEvents()
 cat.apply_info("unsloth/Q", uns)

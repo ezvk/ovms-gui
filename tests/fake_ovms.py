@@ -37,6 +37,9 @@ if "--configure" in a:
     # Comme OVMS 2026.5 : sans --task, --target_device est ignoré (plus de ligne device).
     dev = opt("--target_device", "") if "--task" in a else ""
     extra = '\n tool_parser: "%s",' % opt("--tool_parser") if opt("--tool_parser") else ""
+    # Comme OVMS 2026.5 : models_path "." sauf --gguf_filename ; plugin_config tel quel.
+    extra += '\n models_path: "./%s",' % opt("--gguf_filename") if opt("--gguf_filename") else '\n models_path: ".",'
+    extra += "\n plugin_config: '%s'," % opt("--plugin_config") if opt("--plugin_config") else ""
     g.write_text('node { calculator: "%s"\n node_options: { [x.y]: {\n device: "%s",%s\n } } }'
                  % (CALC.get(opt("--task"), "HttpLLMCalculator"), dev, extra))
     sys.exit(0)

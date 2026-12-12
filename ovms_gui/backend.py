@@ -70,6 +70,8 @@ class LocalModel:
     served: bool = False
     size: int = 0
     linked: bool = False        # importé : liens vers un dossier existant, pas une copie
+    gguf: str = ""              # fichier .gguf servi directement ("" sinon)
+    gguf_reader: str = ""       # GGUF_READER du graphe ("" = LEGACY, le défaut de GenAI)
 
 
 def parse_graph(text: str) -> tuple[str, str]:
@@ -77,6 +79,26 @@ def parse_graph(text: str) -> tuple[str, str]:
     task = next((t for calc, t in TASKS.items() if calc in text), "")
     m = re.search(r'(?:target_)?device:\s*"([^"]*)"', text)
     return task, (m.group(1) if m else "")
+
+
+def graph_gguf(text: str) -> str:
+    """Le fichier .gguf servi directement par un graphe ("" si ce n'est pas un GGUF)."""
+    m = re.search(r'models_path:\s*"(?:\./)?([^"]*\.gguf)"', text)
+    return m.group(1) if m else ""
+
+
+def graph_gguf_reader(path: Path) -> str:
+    """GGUF_READER du plugin_config d'un graphe ("" = lecteur par défaut, LEGACY)."""
+    try:
+        text = (path / "graph.pbtxt").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return ""
+    m = re.search(r"plugin_config:\s*'([^']*)'", text)
+    try:
+        value = json.loads(m.group(1)).get("GGUF_READER", "") if m else ""
+    except (ValueError, AttributeError):
+        return ""
+    return value if isinstance(value, str) else ""
 
 
 def read_graph(path: Path) -> tuple[str, str]:
@@ -459,6 +481,10 @@ class Backend(QObject):
 
     def _server_line(self, line: str) -> None:
         self.log_line.emit(line)
+        if "legacy GGUF reader failed" in line:
+            self.log_line.emit("[ovms-gui] ⚠ Le lecteur GGUF par défaut (LEGACY) ne connaît pas ce modèle : "
+                               "Modèles → Installés → « Lecteur GGUF : FRONTEND », puis Appliquer. "
+                               "Une architecture récente peut aussi demander un moteur plus récent (page Moteur).")
         devices = engines.parse_devices(line)
         if devices is not None:
             self._set_devices(devices)
@@ -582,6 +608,12 @@ class Backend(QObject):
                 continue
             model = LocalModel(name, path, task, device, name in enabled, name in self.served,
                                linked=linked)
+            try:
+                model.gguf = graph_gguf(graph.read_text(encoding="utf-8", errors="replace"))
+            except OSError:
+                pass
+            if model.gguf:
+                model.gguf_reader = graph_gguf_reader(path)
             if with_size:
                 model.size = self._cached_size(path)
             models.append(model)
@@ -698,8 +730,13 @@ class Backend(QObject):
             return False, out or "ovms --configure a échoué."
         return self.enable(name)
 
-    def set_device(self, name: str, device: str) -> tuple[bool, str]:
+    def set_device(self, name: str, device: str, gguf_reader: str | None = None) -> tuple[bool, str]:
         """Change le périphérique d'un modèle (réécrit graph.pbtxt via --configure).
+
+        GGUF servi directement (models_path = fichier .gguf) : --gguf_filename est repassé,
+        sinon --configure remet models_path à "." et le modèle ne se charge plus (mesuré le
+        2026-12-12). GGUF_READER (LEGACY/FRONTEND, lu par GenAI dans plugin_config) n'est
+        pas propre à un périphérique : il est gardé, ou changé par gguf_reader ("" = défaut).
 
         ⚠️ --task EST OBLIGATOIRE : OVMS 2026.5 ignore --target_device sans lui (mesuré :
         le graphe réécrit n'avait plus de ligne device, donc CPU par défaut). Et --configure
@@ -723,12 +760,33 @@ class Backend(QObject):
             graph = (path / "graph.pbtxt").read_text(encoding="utf-8", errors="replace")
         except OSError:
             graph = ""
+        gguf = graph_gguf(graph)
+        if gguf:
+            args += ["--gguf_filename", gguf]
         plugin = re.search(r"plugin_config:\s*'([^']*)'", graph)
-        if plugin and plugin.group(1) not in ("", "{}"):
+        raw = plugin.group(1) if plugin else ""
+        try:
+            config = json.loads(raw) if raw.strip() else {}
+        except ValueError:
+            config = None
+        if config is None or not isinstance(config, dict):
+            if raw and graph_device(path).split(".")[0] == device:
+                args += ["--plugin_config", raw]
+            elif raw:
+                note = "\nplugin_config retiré (illisible) : " + raw
+        else:
+            keep = {k: v for k, v in config.items() if k == "GGUF_READER"}
             if graph_device(path).split(".")[0] == device:
-                args += ["--plugin_config", plugin.group(1)]
-            else:
-                note = "\nplugin_config retiré (propre à l'ancien périphérique) : " + plugin.group(1)
+                keep = dict(config)
+            elif len(keep) != len(config):
+                note = ("\nplugin_config retiré (propre à l'ancien périphérique) : "
+                        + json.dumps({k: v for k, v in config.items() if k != "GGUF_READER"}))
+            if gguf_reader is not None:
+                keep.pop("GGUF_READER", None)
+                if gguf_reader:
+                    keep["GGUF_READER"] = gguf_reader
+            if keep:
+                args += ["--plugin_config", json.dumps(keep, separators=(",", ":"))]
         ok, out = self._run(args)
         out += note
         if ok:

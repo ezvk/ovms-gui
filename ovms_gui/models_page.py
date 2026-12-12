@@ -289,6 +289,12 @@ class InstalledTab(QWidget):
         self.toggle_btn.clicked.connect(self.toggle_selected)
         self.device_box = device_combo()
         self.device_box.setAccessibleName("Périphérique du modèle sélectionné")
+        self.reader_box = QComboBox()
+        self.reader_box.addItem("Lecteur GGUF : LEGACY (défaut)", "")
+        self.reader_box.addItem("Lecteur GGUF : FRONTEND", "FRONTEND")
+        self.reader_box.setToolTip("LEGACY ne connaît que llama, qwen2 et qwen3 ; FRONTEND (préversion) "
+                                   "couvre bien plus d'architectures, selon la version du moteur.")
+        self.reader_box.hide()
         self.device_btn = QPushButton("Appliquer")
         self.device_btn.setToolTip("Réécrit le graphe du modèle pour ce périphérique")
         self.device_btn.clicked.connect(self.change_device)
@@ -302,6 +308,7 @@ class InstalledTab(QWidget):
         actions.addSpacing(12)
         actions.addWidget(QLabel("Périphérique"))
         actions.addWidget(self.device_box)
+        actions.addWidget(self.reader_box)
         actions.addWidget(self.device_btn)
         actions.addStretch(1)
         actions.addWidget(self.delete_btn)
@@ -350,6 +357,9 @@ class InstalledTab(QWidget):
         self.toggle_btn.setText("Désactiver" if m and m.enabled else "Activer")
         if m:
             self.device_box.setCurrentIndex(max(0, self.device_box.findData(m.device.split(".")[0])))
+        self.reader_box.setVisible(bool(m and m.gguf))
+        if m and m.gguf:
+            self.reader_box.setCurrentIndex(max(0, self.reader_box.findData(m.gguf_reader)))
 
     def _report(self, ok: bool, out: str, title: str) -> None:
         if not ok:
@@ -364,7 +374,8 @@ class InstalledTab(QWidget):
     def change_device(self) -> None:
         m = self._selected()
         if m:
-            ok, out = self.backend.set_device(m.name, self.device_box.currentData())
+            reader = self.reader_box.currentData() if m.gguf else None
+            ok, out = self.backend.set_device(m.name, self.device_box.currentData(), reader)
             self._report(ok, out, "Changement de périphérique")
 
     def delete_selected(self) -> None:
