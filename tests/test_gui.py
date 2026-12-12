@@ -103,6 +103,17 @@ ok_ov = {"pipeline_tag": "text-generation", "siblings": [{"rfilename": f} for f 
          ("config.json", "openvino_model.xml", "openvino_tokenizer.xml", "openvino_detokenizer.xml")]}
 assert repo_problem(ok_ov) == "" and repo_problem(info, gguf=True) == "" and repo_problem({}) == ""
 assert "gguf" in repo_problem(ok_ov, gguf=True)
+# GGUF d'unsloth (vu le 2026-12-12) : annexes masquées, parties regroupées sous la première
+from ovms_gui.models_page import gguf_choices
+uns = {"siblings": [{"rfilename": n, "size": z} for n, z in (
+    ("MTP/dflash-Q-Q4_K_M.gguf", 2), ("MTP/mtp-Q-Q8_0.gguf", 3), ("mmproj-F16.gguf", 9),
+    ("UD-Q4_K_S/Q-UD-Q4_K_S-00002-of-00002.gguf", 115), ("UD-Q4_K_S/Q-UD-Q4_K_S-00001-of-00002.gguf", 227),
+    ("Q-Q8_0.gguf", 50), ("README.md", 1))]}
+ch, hidden = gguf_choices(uns)
+assert hidden == 3 and sorted(ch) == [("Q-Q8_0.gguf", 50, 1),
+                                      ("UD-Q4_K_S/Q-UD-Q4_K_S-00001-of-00002.gguf", 342, 2)], ch
+assert repo_total_size(uns, "UD-Q4_K_S/Q-UD-Q4_K_S-00001-of-00002.gguf") == 343
+assert repo_total_size(uns, "Q-Q8_0.gguf") == 51
 banner.total = 4096; banner.on_progress(2048); assert banner.bar.value() == 500
 log = (tmp / "data/ovms-gui/logs/ovms-gui.log").read_text(); assert "[pull] $" in log and "downloading 3/3" in log
 ms = be.local_models(); assert [m.name for m in ms] == ["OpenVINO/Qwen3-test-ov"], ms
@@ -281,6 +292,14 @@ t = ModelTrial(be, str(eng[0].binary), E.cache_dir(eng[0].id)); t.finished.conne
 wait(lambda: trial, ms=20000, what="trial"); assert trial[0] == ({"OpenVINO/Llm-int4-ov": "ok"}, ""), trial
 E.remove(eng[0].id); assert E.installed() == []
 srv.shutdown()
+
+# -------------------------------------------- GGUF rangé dans un sous-dossier du dépôt HF
+done = []; be.pull_finished.connect(lambda st, n: done.append(st))
+be.pull("unsloth/Sous-GGUF", gguf_filename="UD-Q4_K_S/Sous-00001-of-00002.gguf")
+wait(lambda: done, ms=15000, what="pull gguf sous-dossier")
+assert done[-1] == B.PULL_OK, banner.log.toPlainText()[-400:]
+assert (be.settings.repo / "unsloth/Sous-GGUF/UD-Q4_K_S/Sous-00001-of-00002.gguf").is_file()
+assert be.delete("unsloth/Sous-GGUF")[0]
 
 # -------------------------------------------- conversion durable d'un GGUF
 from ovms_gui import gguf_convert as G

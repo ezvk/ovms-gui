@@ -755,6 +755,16 @@ class Backend(QObject):
             args += ["--target_device", device]
         if gguf_filename:
             args += ["--gguf_filename", gguf_filename]
+            # OVMS 2026.5 n'écrit pas un GGUF rangé dans un sous-dossier du dépôt HF (MTP/…,
+            # UD-Q4_K_S/…) si ce dossier n'existe pas : « cannot open file to write », curl 23.
+            # Mesuré le 2026-12-12 : dossier créé d'avance, téléchargement et graph.pbtxt corrects
+            # (models_path "./MTP/….gguf").
+            sub = Path(gguf_filename).parent
+            if sub != Path("."):
+                try:
+                    (self.settings.repo / source / sub).mkdir(parents=True, exist_ok=True)
+                except OSError as e:
+                    self.pull_log.emit(f"Impossible de créer {sub} : {e}")
             task = task or "text_generation"   # le GGUF n'est géré que pour la génération de texte
         if task:
             args += ["--task", task]

@@ -20,6 +20,10 @@ if "--pull" in a:
     name = opt("--model_name"); d = Path(opt("--model_repository_path")) / name
     if "inexistant" in name: print("[ERROR] repository not found"); sys.exit(1)
     d.mkdir(parents=True, exist_ok=True)
+    gf = opt("--gguf_filename")
+    if gf and not (d / gf).parent.is_dir():   # comme OVMS 2026.5 : pas de création du sous-dossier
+        print(f"failure, cannot open file to write: {d / gf}"); sys.exit(1)
+    if gf: (d / gf).write_bytes(b"GGUF")
     for i in range(3): print(f"[INFO] downloading {i+1}/3", flush=True); time.sleep(0.2)
     (d / "openvino_model.bin").write_bytes(b"x" * 2048)
     (d / "graph.pbtxt").write_text('node { calculator: "HttpLLMCalculator"\n device: "%s" }' % (opt("--target_device") or "CPU"))

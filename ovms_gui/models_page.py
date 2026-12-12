@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import time
 from pathlib import Path
 from urllib.parse import quote, urlencode
@@ -452,6 +453,7 @@ class CatalogTab(QWidget):
         self.gguf_file.setMinimumWidth(240)
         self.gguf_file.lineEdit().setPlaceholderText("fichier .gguf")
         self.gguf_file.setVisible(False)
+        self.gguf_file.currentTextChanged.connect(self._gguf_note)
         self.pull_device = device_combo(self.backend.settings["default_device"])
         self.pull_device.setAccessibleName("Périphérique du modèle téléchargé")
         self.pull_btn = QPushButton("Télécharger")
@@ -556,7 +558,7 @@ class CatalogTab(QWidget):
         self.warn.hide()
         if self._files_reply is not None:
             self._files_reply.abort()
-        reply = self._hf_get(f"{self._hf()}/api/models/{quote(mid)}")
+        reply = self._hf_get(f"{self._hf()}/api/models/{quote(mid)}?blobs=true")
         self._files_reply = reply
         reply.finished.connect(lambda: self._on_files(reply, mid))
 
@@ -569,8 +571,7 @@ class CatalogTab(QWidget):
             return
         try:
             info = json.loads(bytes(reply.readAll()).decode("utf-8"))
-            files = [s["rfilename"] for s in info.get("siblings", [])
-                     if s.get("rfilename", "").endswith(".gguf")]
+            choices, hidden = gguf_choices(info)
         except (ValueError, KeyError, TypeError, AttributeError):
             return
         problem = repo_problem(info, self.gguf.isChecked())
@@ -580,10 +581,39 @@ class CatalogTab(QWidget):
         if not self.gguf.isChecked():
             return
         self.gguf_file.clear()
-        self.gguf_file.addItems(files)
-        preferred = next((f for f in files if "q4_k_m" in f.lower()), None)
+        self._gguf_sizes = {}
+        for name, size, parts in choices:
+            self._gguf_sizes[name] = (size, parts)
+            self.gguf_file.addItem(name)
+            self.gguf_file.setItemData(self.gguf_file.count() - 1,
+                                       f"{human_size(size)}" + (f" en {parts} parties" if parts > 1 else ""),
+                                       Qt.ToolTipRole)
+        self._gguf_hidden = hidden
+        preferred = next((n for n, _s, _p in choices if "q4_k_m" in n.lower()), None)
         if preferred:
             self.gguf_file.setCurrentText(preferred)
+        self._gguf_note()
+
+    def _gguf_note(self, *_args) -> None:
+        """Taille du GGUF choisi, alerte s'il dépasse la mémoire, fichiers annexes masqués."""
+        if not self.gguf.isChecked() or not hasattr(self, "_gguf_sizes"):
+            return
+        lines = []
+        if self._problem[1]:
+            lines.append("⚠ " + self._problem[1])
+        size, parts = self._gguf_sizes.get(self.gguf_file.currentText().strip(), (0, 0))
+        if size:
+            text = f"{human_size(size)}" + (f" en {parts} parties" if parts > 1 else "")
+            total = mem_total()
+            if total and size > total * 0.9:
+                text = (f"⚠ {text} : plus que la mémoire de cette machine ({human_size(total)}), "
+                        "le modèle ne pourra pas être chargé.")
+            lines.append(text)
+        if self._gguf_hidden:
+            lines.append(f"{self._gguf_hidden} fichier(s) annexe(s) masqué(s) (mmproj, MTP, dflash) : "
+                         "ce ne sont pas des modèles à servir.")
+        self.warn.setText("<br>".join(lines))
+        self.warn.setVisible(bool(lines))
 
     # ------------------------------------------------------------ téléchargement
     def on_pull_clicked(self) -> None:
@@ -678,12 +708,67 @@ def repo_problem(info: dict, gguf: bool = False) -> str:
     return ""
 
 
+_SPLIT = re.compile(r"-(\d{5})-of-(\d{5})\.gguf$")
+
+
+def mem_total() -> int:
+    """Mémoire vive de la machine, en octets (0 si inconnue)."""
+    try:
+        for line in Path("/proc/meminfo").read_text().splitlines():
+            if line.startswith("MemTotal:"):
+                return int(line.split()[1]) * 1024
+    except (OSError, ValueError, IndexError):
+        pass
+    return 0
+
+
+def gguf_auxiliary(name: str) -> bool:
+    """Fichier GGUF qui n'est pas un modèle à servir : projecteur de vision (mmproj), têtes
+    MTP et modèles d'appoint du décodage spéculatif (dflash), rangés à part par unsloth."""
+    base = name.rsplit("/", 1)[-1].lower()
+    return (base.startswith(("mmproj", "mtp-", "dflash-")) or name.lower().startswith("mtp/"))
+
+
+def gguf_choices(info: dict) -> tuple[list[tuple[str, int, int]], int]:
+    """Les GGUF servables d'un dépôt : [(fichier à passer à --gguf_filename, taille totale,
+    nombre de parties)], plus le nombre de fichiers annexes masqués.
+
+    Un modèle découpé (…-00001-of-00003.gguf) se désigne par sa PREMIÈRE partie seulement
+    (OVMS, demos/gguf/README.md) ; sa taille est la somme des parties.
+    """
+    groups: dict[str, list] = {}
+    hidden = 0
+    for f in info.get("siblings", []):
+        name = f.get("rfilename", "") if isinstance(f, dict) else ""
+        if not name.endswith(".gguf"):
+            continue
+        if gguf_auxiliary(name):
+            hidden += 1
+            continue
+        m = _SPLIT.search(name)
+        key = name[:m.start()] if m else name
+        g = groups.setdefault(key, [name, 0, 0])
+        if m and m.group(1) == "00001":
+            g[0] = name
+        g[1] += int(f.get("size") or 0)
+        g[2] += 1
+    return [tuple(g) for g in groups.values()], hidden
+
+
 def repo_total_size(info: dict, gguf: str = "") -> int:
-    """Somme des tailles de fichiers d'un dépôt HF (réponse de /api/models/<id>?blobs=true)."""
+    """Somme des tailles de fichiers d'un dépôt HF (réponse de /api/models/<id>?blobs=true).
+
+    En GGUF, une seule quantification est téléchargée : toutes ses parties si elle est
+    découpée, aucun autre .gguf.
+    """
+    m = _SPLIT.search(gguf) if gguf else None
+    prefix = gguf[:m.start()] if m else None
     total = 0
     for f in info.get("siblings", []):
         name = f.get("rfilename", "")
         if gguf and name.endswith(".gguf") and name != gguf:
-            continue                      # en GGUF, une seule quantification est téléchargée
+            n = _SPLIT.search(name)
+            if prefix is None or not n or name[:n.start()] != prefix:
+                continue
         total += int(f.get("size") or 0)
     return total
