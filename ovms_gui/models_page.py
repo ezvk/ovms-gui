@@ -453,7 +453,7 @@ class CatalogTab(QWidget):
         self.gguf_file.setMinimumWidth(240)
         self.gguf_file.lineEdit().setPlaceholderText("fichier .gguf")
         self.gguf_file.setVisible(False)
-        self.gguf_file.currentTextChanged.connect(self._gguf_note)
+        self.gguf_file.currentTextChanged.connect(self._size_note)
         self.pull_device = device_combo(self.backend.settings["default_device"])
         self.pull_device.setAccessibleName("Périphérique du modèle téléchargé")
         self.pull_btn = QPushButton("Télécharger")
@@ -571,39 +571,59 @@ class CatalogTab(QWidget):
             return
         try:
             info = json.loads(bytes(reply.readAll()).decode("utf-8"))
-            choices, hidden = gguf_choices(info)
+            self.apply_info(mid, info)
         except (ValueError, KeyError, TypeError, AttributeError):
             return
-        problem = repo_problem(info, self.gguf.isChecked())
-        self._problem = (mid, problem)
-        self.warn.setText("⚠ " + problem if problem else "")
-        self.warn.setVisible(bool(problem))
-        if not self.gguf.isChecked():
-            return
+
+    def apply_info(self, mid: str, info: dict) -> None:
+        """Réponse /api/models/<id>?blobs=true : tailles, fichiers GGUF, problèmes."""
+        choices, hidden = gguf_choices(info)
+        gguf = self.gguf.isChecked()
+        self._problem = (mid, repo_problem(info, gguf))
+        self._gguf_sizes, self._gguf_hidden = {}, hidden if gguf else 0
+        self._repo_size = 0 if gguf else repo_total_size(info)
+        if not gguf:
+            self._mark_result(mid, self._repo_size)
+            return self._size_note()
+        self.gguf_file.blockSignals(True)
         self.gguf_file.clear()
-        self._gguf_sizes = {}
         for name, size, parts in choices:
             self._gguf_sizes[name] = (size, parts)
-            self.gguf_file.addItem(name)
-            self.gguf_file.setItemData(self.gguf_file.count() - 1,
-                                       f"{human_size(size)}" + (f" en {parts} parties" if parts > 1 else ""),
-                                       Qt.ToolTipRole)
-        self._gguf_hidden = hidden
-        preferred = next((n for n, _s, _p in choices if "q4_k_m" in n.lower()), None)
-        if preferred:
-            self.gguf_file.setCurrentText(preferred)
-        self._gguf_note()
+            # texte affiché : fichier + taille ; donnée : le nom exact pour --gguf_filename
+            self.gguf_file.addItem(f"{name}  —  {size_text(size, parts)}", name)
+        preferred = next((i for i, (n, _s, _p) in enumerate(choices) if "q4_k_m" in n.lower()), 0)
+        if choices:
+            self.gguf_file.setCurrentIndex(preferred)
+        self.gguf_file.blockSignals(False)
+        self._size_note()
 
-    def _gguf_note(self, *_args) -> None:
-        """Taille du GGUF choisi, alerte s'il dépasse la mémoire, fichiers annexes masqués."""
-        if not self.gguf.isChecked() or not hasattr(self, "_gguf_sizes"):
+    def gguf_selected(self) -> str:
+        """Le fichier choisi dans la liste, ou celui tapé à la main."""
+        i = self.gguf_file.currentIndex()
+        if i >= 0 and self.gguf_file.currentText() == self.gguf_file.itemText(i):
+            return self.gguf_file.itemData(i) or ""
+        return self.gguf_file.currentText().strip()
+
+    def _mark_result(self, mid: str, size: int) -> None:
+        """Ajoute la taille à la ligne du modèle dans les résultats de recherche."""
+        for row in range(self.results.count()):
+            item = self.results.item(row)
+            if item.data(Qt.UserRole) == mid and size and "· " + human_size(size) not in item.text():
+                item.setText(f"{item.text()} · {human_size(size)}")
+
+    def _size_note(self, *_args) -> None:
+        """Taille de ce qui sera téléchargé, alerte mémoire, problèmes, annexes masquées."""
+        if not hasattr(self, "_gguf_sizes"):
             return
         lines = []
         if self._problem[1]:
             lines.append("⚠ " + self._problem[1])
-        size, parts = self._gguf_sizes.get(self.gguf_file.currentText().strip(), (0, 0))
+        if self.gguf.isChecked():
+            size, parts = self._gguf_sizes.get(self.gguf_selected(), (0, 0))
+        else:
+            size, parts = self._repo_size, 1
         if size:
-            text = f"{human_size(size)}" + (f" en {parts} parties" if parts > 1 else "")
+            text = "À télécharger : " + size_text(size, parts)
             total = mem_total()
             if total and size > total * 0.9:
                 text = (f"⚠ {text} : plus que la mémoire de cette machine ({human_size(total)}), "
@@ -632,7 +652,7 @@ class CatalogTab(QWidget):
                 self, "Télécharger un modèle",
                 self._problem[1] + "\n\nTélécharger quand même ?") != QMessageBox.Yes:
             return
-        gguf = self.gguf_file.currentText().strip() if self.gguf.isChecked() else ""
+        gguf = self.gguf_selected() if self.gguf.isChecked() else ""
         gguf = gguf if gguf.endswith(".gguf") else ""
         if self._size_reply is not None:
             self._size_reply.abort()
@@ -709,6 +729,10 @@ def repo_problem(info: dict, gguf: bool = False) -> str:
 
 
 _SPLIT = re.compile(r"-(\d{5})-of-(\d{5})\.gguf$")
+
+
+def size_text(size: int, parts: int = 1) -> str:
+    return human_size(size) + (f" en {parts} parties" if parts > 1 else "")
 
 
 def mem_total() -> int:

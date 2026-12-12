@@ -23,7 +23,8 @@ for f in ("fake_ovms.py", "fake_nix_build.py"):
     os.chmod(HERE / f, 0o755)
 
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication
+from PySide6.QtCore import Qt
+from PySide6.QtWidgets import QApplication, QListWidgetItem
 from ovms_gui import backend as B, engines as E
 from ovms_gui.app import MainWindow, STYLE, Tray
 from ovms_gui.config import Settings, set_autostart, autostart_enabled
@@ -292,6 +293,23 @@ t = ModelTrial(be, str(eng[0].binary), E.cache_dir(eng[0].id)); t.finished.conne
 wait(lambda: trial, ms=20000, what="trial"); assert trial[0] == ({"OpenVINO/Llm-int4-ov": "ok"}, ""), trial
 E.remove(eng[0].id); assert E.installed() == []
 srv.shutdown()
+
+# -------------------------------------------- aperçu de la taille avant téléchargement
+cat.gguf.setChecked(True); app.processEvents()
+cat.apply_info("unsloth/Q", uns)
+items = [cat.gguf_file.itemText(i) for i in range(cat.gguf_file.count())]
+assert any(t.startswith("UD-Q4_K_S/Q-UD-Q4_K_S-00001-of-00002.gguf  —  ") and "en 2 parties" in t for t in items), items
+cat.gguf_file.setCurrentIndex(items.index(next(t for t in items if t.startswith("UD-"))))
+assert cat.gguf_selected() == "UD-Q4_K_S/Q-UD-Q4_K_S-00001-of-00002.gguf"
+assert "À télécharger : 342 o en 2 parties" in cat.warn.text() and "3 fichier(s) annexe(s)" in cat.warn.text(), cat.warn.text()
+cat.gguf_file.setEditText("autre.gguf"); assert cat.gguf_selected() == "autre.gguf"
+big = {"siblings": [{"rfilename": "x.gguf", "size": 10**15}]}
+cat.apply_info("g/x", big); assert "plus que la mémoire" in cat.warn.text(), cat.warn.text()
+cat.fmt_ov.setChecked(True); app.processEvents(); assert not cat.gguf.isChecked()
+cat.results.clear(); it = QListWidgetItem("OpenVINO/M-ov    —  42 téléchargements"); it.setData(Qt.UserRole, "OpenVINO/M-ov"); cat.results.addItem(it)
+cat.apply_info("OpenVINO/M-ov", ok_ov | {"siblings": [{"rfilename": "config.json", "size": 1500},
+               {"rfilename": "openvino_tokenizer.xml", "size": 500}]})
+assert "À télécharger : 2 Ko" in cat.warn.text() and it.text().endswith("· 2 Ko"), (cat.warn.text(), it.text())
 
 # -------------------------------------------- GGUF rangé dans un sous-dossier du dépôt HF
 done = []; be.pull_finished.connect(lambda st, n: done.append(st))
