@@ -94,6 +94,15 @@ assert "Terminé" in banner.detail.text()
 from ovms_gui.models_page import repo_total_size
 info = {"siblings": [{"rfilename": "a.Q4_K_M.gguf", "size": 10}, {"rfilename": "a.Q8_0.gguf", "size": 99}, {"rfilename": "README.md", "size": 1}]}
 assert repo_total_size(info) == 110 and repo_total_size(info, "a.Q4_K_M.gguf") == 11
+# dépôt fait pour un autre moteur (vu le 2026-12-12) : signalé avant le téléchargement
+from ovms_gui.models_page import repo_problem
+omko = {"pipeline_tag": "text-generation", "siblings": [{"rfilename": f} for f in
+        ("openvino_model.xml", "openvino_model.bin", "tokenizer.json", "omko.json")]}
+assert "config.json" in repo_problem(omko)
+ok_ov = {"pipeline_tag": "text-generation", "siblings": [{"rfilename": f} for f in
+         ("config.json", "openvino_model.xml", "openvino_tokenizer.xml", "openvino_detokenizer.xml")]}
+assert repo_problem(ok_ov) == "" and repo_problem(info, gguf=True) == "" and repo_problem({}) == ""
+assert "gguf" in repo_problem(ok_ov, gguf=True)
 banner.total = 4096; banner.on_progress(2048); assert banner.bar.value() == 500
 log = (tmp / "data/ovms-gui/logs/ovms-gui.log").read_text(); assert "[pull] $" in log and "downloading 3/3" in log
 ms = be.local_models(); assert [m.name for m in ms] == ["OpenVINO/Qwen3-test-ov"], ms

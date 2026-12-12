@@ -763,7 +763,13 @@ class Backend(QObject):
         proc = QProcess(self)
         proc.setProcessChannelMode(QProcess.MergedChannels)
         proc.setProcessEnvironment(self._env())
-        attach_lines(proc, self.pull_log.emit)
+        self._pull_no_task = False
+
+        def line(text: str) -> None:
+            if "Could not infer model task" in text:
+                self._pull_no_task = True
+            self.pull_log.emit(text)
+        attach_lines(proc, line)
         proc.finished.connect(self._on_pull_done)
         proc.errorOccurred.connect(lambda e: e == QProcess.FailedToStart and (
             self.pull_log.emit(f"Impossible de lancer ovms : {proc.errorString()}"),
@@ -797,5 +803,9 @@ class Backend(QObject):
         else:
             status = PULL_FAILED
             self.pull_log.emit(f"Échec du téléchargement (code {code}).")
+            if getattr(self, "_pull_no_task", False):
+                self.pull_log.emit("OVMS n'a pas trouvé config.json dans ce dépôt : ce n'est pas un export "
+                                   "OpenVINO standard (optimum-intel), probablement fait pour un autre "
+                                   "moteur. Voir la fiche du modèle.")
         self.models_changed.emit()
         self.pull_finished.emit(status, name)

@@ -353,6 +353,10 @@ class CatalogTab(QWidget):
         self.pull_device.setAccessibleName("Périphérique du modèle téléchargé")
         self.pull_btn = QPushButton("Télécharger")
         self.pull_btn.clicked.connect(self.on_pull_clicked)
+        self.warn = QLabel()
+        self.warn.setWordWrap(True)
+        self.warn.hide()
+        self._problem: tuple[str, str] = ("", "")       # (dépôt, ce qui manque pour OVMS)
 
         srow = QHBoxLayout()
         srow.addWidget(self.search, 1)
@@ -368,6 +372,7 @@ class CatalogTab(QWidget):
         lay.addLayout(srow)
         lay.addWidget(self.results, 1)
         lay.addLayout(prow)
+        lay.addWidget(self.warn)
 
     def showEvent(self, event) -> None:
         super().showEvent(event)
@@ -444,14 +449,15 @@ class CatalogTab(QWidget):
             return
         self.source.setText(mid)
         self.gguf_file.clear()
-        if self.gguf.isChecked():
-            if self._files_reply is not None:
-                self._files_reply.abort()
-            reply = self._hf_get(f"{self._hf()}/api/models/{quote(mid)}")
-            self._files_reply = reply
-            reply.finished.connect(lambda: self._on_files(reply))
+        self._problem = ("", "")
+        self.warn.hide()
+        if self._files_reply is not None:
+            self._files_reply.abort()
+        reply = self._hf_get(f"{self._hf()}/api/models/{quote(mid)}")
+        self._files_reply = reply
+        reply.finished.connect(lambda: self._on_files(reply, mid))
 
-    def _on_files(self, reply: QNetworkReply) -> None:
+    def _on_files(self, reply: QNetworkReply, mid: str = "") -> None:
         current = reply is self._files_reply
         if current:
             self._files_reply = None
@@ -463,6 +469,12 @@ class CatalogTab(QWidget):
             files = [s["rfilename"] for s in info.get("siblings", [])
                      if s.get("rfilename", "").endswith(".gguf")]
         except (ValueError, KeyError, TypeError, AttributeError):
+            return
+        problem = repo_problem(info, self.gguf.isChecked())
+        self._problem = (mid, problem)
+        self.warn.setText("⚠ " + problem if problem else "")
+        self.warn.setVisible(bool(problem))
+        if not self.gguf.isChecked():
             return
         self.gguf_file.clear()
         self.gguf_file.addItems(files)
@@ -482,6 +494,10 @@ class CatalogTab(QWidget):
             return
         if not self.backend.ovms:
             QMessageBox.warning(self, "Télécharger un modèle", "Moteur introuvable : voir la page Moteur.")
+            return
+        if self._problem[0] == source and self._problem[1] and QMessageBox.question(
+                self, "Télécharger un modèle",
+                self._problem[1] + "\n\nTélécharger quand même ?") != QMessageBox.Yes:
             return
         gguf = self.gguf_file.currentText().strip() if self.gguf.isChecked() else ""
         gguf = gguf if gguf.endswith(".gguf") else ""
@@ -534,6 +550,29 @@ class ModelsPage(QWidget):
     def _on_pull_finished(self, status: str, _name: str) -> None:
         self.banner.finished(status)
         self.catalog.pull_btn.setText("Télécharger")
+
+
+def repo_problem(info: dict, gguf: bool = False) -> str:
+    """Ce qui empêche OVMS de servir un dépôt HF, d'après sa liste de fichiers ("" si rien).
+
+    ovms --pull devine la tâche depuis config.json (ou model_index.json pour l'image) : un
+    dépôt qui n'en a pas est refusé (« Could not infer model task »), vu le 2026-12-12 avec
+    un paquet fait pour un autre moteur (omko). Un LLM OpenVINO a aussi besoin du
+    tokeniseur converti (openvino_tokenizer.xml / openvino_detokenizer.xml).
+    """
+    files = {s.get("rfilename", "") for s in info.get("siblings", []) if isinstance(s, dict)}
+    if not files:
+        return ""                                   # liste absente : on ne conclut rien
+    if gguf:
+        return "" if any(f.endswith(".gguf") for f in files) else "Ce dépôt ne contient aucun fichier .gguf."
+    if not files & {"config.json", "model_index.json"}:
+        return ("Ce dépôt n'a pas de config.json : ce n'est pas un export OpenVINO standard "
+                "(optimum-intel), OVMS ne saura pas quoi en faire. Voir la fiche du modèle.")
+    if (info.get("pipeline_tag") in ("text-generation", "image-text-to-text")
+            and "openvino_tokenizer.xml" not in files):
+        return ("Pas de openvino_tokenizer.xml : OVMS ne pourra pas servir ce modèle de texte "
+                "(tokeniseur non converti).")
+    return ""
 
 
 def repo_total_size(info: dict, gguf: str = "") -> int:
