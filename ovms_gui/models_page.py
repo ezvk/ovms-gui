@@ -17,7 +17,7 @@ from PySide6.QtWidgets import (QAbstractItemView, QButtonGroup, QComboBox, QDial
                                QTableWidget, QTableWidgetItem, QTabWidget, QToolButton,
                                QVBoxLayout, QWidget)
 
-from . import gguf_convert
+from . import gguf_convert, gguf_header
 from .backend import (DEVICES, PULL_CANCELLED, PULL_OK, RUNNING, TASK_LABELS, Backend,
                       find_model_dirs, graph_device, guess_task, human_size)
 
@@ -465,6 +465,9 @@ class CatalogTab(QWidget):
         self.gguf_file.lineEdit().setPlaceholderText("fichier .gguf")
         self.gguf_file.setVisible(False)
         self.gguf_file.currentTextChanged.connect(self._size_note)
+        self.gguf_file.currentIndexChanged.connect(self._check_header)
+        self._header_reply: QNetworkReply | None = None
+        self._header_notes: dict[tuple[str, str], str] = {}   # (dépôt, fichier) → alerte
         self.pull_device = device_combo(self.backend.settings["default_device"])
         self.pull_device.setAccessibleName("Périphérique du modèle téléchargé")
         self.pull_btn = QPushButton("Télécharger")
@@ -509,9 +512,11 @@ class CatalogTab(QWidget):
     def _hf(self) -> str:
         return (self.backend.settings["hf_endpoint"] or "https://huggingface.co").rstrip("/")
 
-    def _hf_get(self, url: str) -> QNetworkReply:
+    def _hf_get(self, url: str, headers: dict[bytes, bytes] | None = None) -> QNetworkReply:
         req = QNetworkRequest(QUrl(url))
         req.setTransferTimeout(15000)
+        for key, value in (headers or {}).items():
+            req.setRawHeader(key, value)
         token = self.backend.settings["hf_token"]
         if token:
             req.setRawHeader(b"Authorization", f"Bearer {token}".encode())
@@ -607,6 +612,36 @@ class CatalogTab(QWidget):
             self.gguf_file.setCurrentIndex(preferred)
         self.gguf_file.blockSignals(False)
         self._size_note()
+        self._check_header()
+
+    def _check_header(self, *_args) -> None:
+        """Lit l'en-tête du GGUF choisi (quelques Mo) : types que le moteur ne lira pas ?"""
+        mid, name = self._problem[0], self.gguf_selected()
+        if not self.gguf.isChecked() or not mid or name not in getattr(self, "_gguf_sizes", {}):
+            return
+        if (mid, name) in self._header_notes:
+            return self._size_note()
+        if self._header_reply is not None:
+            self._header_reply.abort()
+        reply = self._hf_get(f"{self._hf()}/{mid}/resolve/main/{quote(name)}",
+                             {b"Range": f"bytes=0-{gguf_header.HEADER_BYTES - 1}".encode()})
+        self._header_reply = reply
+        reply.finished.connect(lambda: self._on_header(reply, mid, name))
+
+    def _on_header(self, reply: QNetworkReply, mid: str, name: str) -> None:
+        current = reply is self._header_reply
+        if current:
+            self._header_reply = None
+        reply.deleteLater()
+        if reply.error() != QNetworkReply.NoError:
+            return
+        try:
+            counts, complete = gguf_header.tensor_types(bytes(reply.readAll()))
+        except ValueError:
+            return
+        self._header_notes[(mid, name)] = gguf_header.unsupported_note(counts, complete)
+        if current:
+            self._size_note()
 
     def gguf_selected(self) -> str:
         """Le fichier choisi dans la liste, ou celui tapé à la main."""
@@ -640,6 +675,10 @@ class CatalogTab(QWidget):
                 text = (f"⚠ {text} : plus que la mémoire de cette machine ({human_size(total)}), "
                         "le modèle ne pourra pas être chargé.")
             lines.append(text)
+        if self.gguf.isChecked():
+            note = self._header_notes.get((self._problem[0], self.gguf_selected()), "")
+            if note:
+                lines.append("⚠ " + note)
         if self._gguf_hidden:
             lines.append(f"{self._gguf_hidden} fichier(s) annexe(s) masqué(s) (mmproj, MTP, dflash) : "
                          "ce ne sont pas des modèles à servir.")

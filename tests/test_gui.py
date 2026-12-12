@@ -304,6 +304,28 @@ bub.copy_all()
 assert app.clipboard().text() == "Réflexion : je pense\n\n**Bonjour**\n\nErreur : boum", app.clipboard().text()
 bub.hide()
 
+# -------------------------------------------- en-tête GGUF : types de quantification
+import struct
+from ovms_gui import gguf_header as H
+def fake_gguf(types):
+    out = b"GGUF" + struct.pack("<IQQ", 3, len(types), 2)
+    out += struct.pack("<Q", 20) + b"general.architecture" + struct.pack("<I", 8) + struct.pack("<Q", 4) + b"test"
+    out += struct.pack("<Q", 3) + b"arr" + struct.pack("<IIQ", 9, 4, 3) + struct.pack("<3I", 1, 2, 3)
+    for i, t in enumerate(types):
+        n = f"t{i}".encode()
+        out += struct.pack("<Q", len(n)) + n + struct.pack("<I", 2) + struct.pack("<QQ", 4, 4) + struct.pack("<IQ", t, 0)
+    return out
+counts, complete = H.tensor_types(fake_gguf([8, 8, 0, 40]))
+assert complete and counts == {8: 2, 0: 1, 40: 1}, counts
+assert "1 en NVFP4" in H.unsupported_note(counts, complete)
+assert H.unsupported_note(*H.tensor_types(fake_gguf([2, 3, 6, 14]))) == ""
+part, complete = H.tensor_types(fake_gguf([8, 40, 40])[:-30]); assert not complete
+try: H.tensor_types(b"PK\x03\x04"); raise AssertionError("pas un GGUF accepté")
+except ValueError: pass
+logs = []; be.log_line.connect(logs.append)
+be._server_line("Check 'tr.bytes_per_block != 0' failed at src/frontends/gguf/src/quant/gguf.cpp:687:")
+assert any("NVFP4" in l for l in logs); be.log_line.disconnect(logs.append)
+
 # -------------------------------------------- GGUF servi directement : périphérique et lecteur
 gd = be.settings.repo / "unsloth/Ink-GGUF"; gd.mkdir(parents=True)
 (gd / "Ink.gguf").write_bytes(b"GGUF")

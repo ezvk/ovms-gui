@@ -481,6 +481,11 @@ class Backend(QObject):
 
     def _server_line(self, line: str) -> None:
         self.log_line.emit(line)
+        if "bytes_per_block != 0" in line:
+            self.log_line.emit("[ovms-gui] ⚠ Ce GGUF contient un type de quantification que le lecteur "
+                               "d'OpenVINO ne lit pas (NVFP4, IQ*, TQ*…) : prenez une autre "
+                               "quantification ou un autre publieur (le catalogue le signale avant "
+                               "le téléchargement).")
         if "legacy GGUF reader failed" in line:
             self.log_line.emit("[ovms-gui] ⚠ Le lecteur GGUF par défaut (LEGACY) ne connaît pas ce modèle : "
                                "Modèles → Installés → « Lecteur GGUF : FRONTEND », puis Appliquer. "
