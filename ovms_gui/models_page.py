@@ -17,7 +17,7 @@ from PySide6.QtWidgets import (QAbstractItemView, QButtonGroup, QComboBox, QDial
                                QTableWidget, QTableWidgetItem, QTabWidget, QToolButton,
                                QVBoxLayout, QWidget)
 
-from . import gguf_convert, gguf_header
+from . import gguf_convert, gguf_header, tokenizer_convert
 from .backend import (DEVICES, PULL_CANCELLED, PULL_OK, RUNNING, TASK_LABELS, Backend,
                       find_model_dirs, graph_device, guess_task, human_size)
 
@@ -98,6 +98,72 @@ class ConvertDialog(QDialog):
             self.start_btn.setEnabled(True)
             for w in (self.name, self.reader, self.device):
                 w.setEnabled(True)
+
+    def close_or_cancel(self) -> None:
+        if self.conv.running():
+            self.conv.cancel()
+        else:
+            self.accept()
+
+    def reject(self) -> None:                       # Échap / fermeture : jamais de conversion orpheline
+        if self.conv.running():
+            if QMessageBox.question(self, self.windowTitle(), "Annuler la conversion en cours ?") != QMessageBox.Yes:
+                return
+            self.conv.cancel()
+        super().reject()
+
+
+class TokenizerDialog(QDialog):
+    """Conversion du tokeniseur d'un modèle installé (voir tokenizer_convert.py)."""
+
+    def __init__(self, backend: Backend, name: str, path: Path, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("Convertir le tokeniseur")
+        self.resize(720, 400)
+        self.path = path
+        self.conv = tokenizer_convert.TokenizerConverter(backend)
+        head = QLabel(f"<b>{name}</b><br>{path}")
+        head.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        note = QLabel("OVMS ne sert un modèle de texte qu'avec openvino_tokenizer.xml et "
+                      "openvino_detokenizer.xml. Ils sont fabriqués ici, sur CPU, à partir du "
+                      "tokenizer.json du modèle, par l'outil convert_tokenizer du moteur en service. "
+                      "Avant de les installer, ovms-gui vérifie sur des phrases témoins qu'ils donnent "
+                      "les mêmes jetons et le même texte que l'original ; sinon rien n'est installé.")
+        note.setWordWrap(True)
+        note.setObjectName("meta")
+        self.log = QPlainTextEdit(readOnly=True)
+        self.log.setMaximumBlockCount(2000)
+        self.bar = QProgressBar()
+        self.bar.setRange(0, 0)
+        self.bar.hide()
+        self.start_btn = QPushButton("Convertir")
+        self.start_btn.setDefault(True)
+        self.start_btn.clicked.connect(self.start)
+        self.close_btn = QPushButton("Fermer")
+        self.close_btn.clicked.connect(self.close_or_cancel)
+        foot = QHBoxLayout()
+        foot.addWidget(self.bar, 1)
+        foot.addWidget(self.start_btn)
+        foot.addWidget(self.close_btn)
+        lay = QVBoxLayout(self)
+        lay.addWidget(head)
+        lay.addWidget(note)
+        lay.addWidget(self.log, 1)
+        lay.addLayout(foot)
+        self.conv.log.connect(self.log.appendPlainText)
+        self.conv.finished.connect(self._finished)
+
+    def start(self) -> None:
+        self.start_btn.setEnabled(False)
+        self.bar.show()
+        self.close_btn.setText("Annuler")
+        self.conv.convert(self.path)
+
+    def _finished(self, ok: bool, message: str) -> None:
+        self.bar.hide()
+        self.log.appendPlainText(message)
+        self.close_btn.setText("Fermer")
+        self.start_btn.setEnabled(not ok)
 
     def close_or_cancel(self) -> None:
         if self.conv.running():
@@ -317,6 +383,12 @@ class InstalledTab(QWidget):
         self.convert_btn.setToolTip("Convertir une fois pour toutes un fichier .gguf en modèle OpenVINO")
         self.convert_btn.clicked.connect(self.convert_clicked)
         actions.addWidget(self.convert_btn)
+        self.tokenizer_btn = QPushButton("Convertir le tokeniseur…")
+        self.tokenizer_btn.setToolTip("Fabriquer openvino_tokenizer.xml à partir du tokenizer.json du "
+                                      "modèle sélectionné, quand le dépôt ne le fournit pas")
+        self.tokenizer_btn.clicked.connect(self.tokenizer_clicked)
+        self.tokenizer_btn.hide()
+        actions.addWidget(self.tokenizer_btn)
         lay = QVBoxLayout(self)
         lay.addWidget(self.table, 1)
         lay.addLayout(actions)
@@ -334,6 +406,8 @@ class InstalledTab(QWidget):
                 state = "◐ Activé, pas encore servi (voir le journal)" if running else "◐ Activé"
             else:
                 state = "○ Désactivé"
+            if not m.gguf and tokenizer_convert.needs_tokenizer(m.path):
+                state += " · ⚠ tokeniseur à convertir"
             size = human_size(m.size) + (" (lié)" if m.linked else "")
             cells = [m.name, TASK_LABELS.get(m.task, m.task), m.device or "Automatique", size, state]
             for col, text in enumerate(cells):
@@ -358,6 +432,7 @@ class InstalledTab(QWidget):
         if m:
             self.device_box.setCurrentIndex(max(0, self.device_box.findData(m.device.split(".")[0])))
         self.reader_box.setVisible(bool(m and m.gguf))
+        self.tokenizer_btn.setVisible(bool(m and not m.gguf and tokenizer_convert.needs_tokenizer(m.path)))
         if m and m.gguf:
             self.reader_box.setCurrentIndex(max(0, self.reader_box.findData(m.gguf_reader)))
 
@@ -394,6 +469,12 @@ class InstalledTab(QWidget):
                                               str(self.backend.settings.repo), "GGUF (*.gguf)")
         if path:
             ConvertDialog(self.backend, Path(path), self).exec()
+
+    def tokenizer_clicked(self) -> None:
+        m = self._selected()
+        if m:
+            TokenizerDialog(self.backend, m.name, m.path, self).exec()
+            self.refresh()
 
     def import_clicked(self) -> None:
         start = "/var/lib/ovmodels" if Path("/var/lib/ovmodels").is_dir() else str(Path.home())
@@ -773,6 +854,9 @@ def repo_problem(info: dict, gguf: bool = False) -> str:
                 "(optimum-intel), OVMS ne saura pas quoi en faire. Voir la fiche du modèle.")
     if (info.get("pipeline_tag") in ("text-generation", "image-text-to-text")
             and "openvino_tokenizer.xml" not in files):
+        if "tokenizer.json" in files:
+            return ("Pas de openvino_tokenizer.xml (tokeniseur non converti) : après le téléchargement, "
+                    "utilisez « Convertir le tokeniseur… » dans Modèles installés.")
         return ("Pas de openvino_tokenizer.xml : OVMS ne pourra pas servir ce modèle de texte "
                 "(tokeniseur non converti).")
     return ""

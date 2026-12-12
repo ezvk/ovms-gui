@@ -419,6 +419,74 @@ assert not ok and "invalide" in msg
 assert G.memory_warning(src / "petit.Q4_0.gguf") == ""
 for n in ("gguf/petit-ov", "gguf/fo-ov"):
     assert be.delete(n)[0]
+
+# -------------------------------------------- tokeniseur non converti : conversion vérifiée
+from ovms_gui import tokenizer_convert as TK
+from ovms_gui.models_page import TokenizerDialog
+# Faux convert_tokenizer : écrit les 4 fichiers ; « ecart » = vérification ratée (code 3),
+# « casse » = échec ; « lent » attend (annulation).
+FAKE_TOK = r"""
+import sys, time
+from pathlib import Path
+src, out = Path(sys.argv[2]), Path(sys.argv[3])
+print("faux convert_tokenizer", flush=True)
+if "casse" in src.name: sys.exit(1)
+if "lent" in src.name: time.sleep(30)
+for f in ("openvino_tokenizer.xml", "openvino_tokenizer.bin", "openvino_detokenizer.xml", "openvino_detokenizer.bin"):
+    (out / f).write_text("tok")
+print("VERIF 0/7" if "ecart" in src.name else "VERIF 7/7", flush=True)
+sys.exit(3 if "ecart" in src.name else 0)
+"""
+TK.missing_python_deps = lambda: []           # transformers n'est pas dans l'environnement de test
+toks = tmp / "toks"
+for n in ("bon", "ecart", "casse", "lent"):
+    d = toks / n; d.mkdir(parents=True)
+    (d / "config.json").write_text('{"architectures": ["XForCausalLM"]}')
+    (d / "openvino_model.xml").write_text("<net/>"); (d / "tokenizer.json").write_text("{}")
+assert TK.needs_tokenizer(toks / "bon") and not TK.needs_tokenizer(toks)
+assert not TK.needs_tokenizer(tmp / "ggufs")                                  # ni modèle ni tokeniseur
+
+def tok_convert(path, cancel=False):
+    res = []; c = TK.TokenizerConverter(be); c.script = FAKE_TOK; logs = []
+    c.log.connect(logs.append); c.finished.connect(lambda ok, m: res.append((ok, m)))
+    c.convert(path)
+    if cancel:
+        wait(lambda: any("faux" in l for l in logs) or res, what="démarrage"); c.cancel()
+    wait(lambda: res, ms=30000, what="tokeniseur " + path.name)
+    return res[0], logs
+
+(ok, msg), logs = tok_convert(toks / "ecart")
+assert not ok and "rien n'est installé" in msg and any("VERIF 0/7" in l for l in logs), (msg, logs)
+assert not (toks / "ecart" / "openvino_tokenizer.xml").exists() and not (toks / "ecart" / TK.WORK).exists()
+(ok, msg), _ = tok_convert(toks / "casse")
+assert not ok and "code 1" in msg and not (toks / "casse" / TK.WORK).exists(), msg
+(ok, msg), _ = tok_convert(toks / "lent", cancel=True)
+assert not ok and "annulée" in msg and not (toks / "lent" / "openvino_tokenizer.xml").exists(), msg
+(ok, msg), _ = tok_convert(toks / "bon")
+assert ok, msg
+assert all((toks / "bon" / f).read_text() == "tok" for f in TK.OUTPUTS) and not (toks / "bon" / TK.WORK).exists()
+(ok, msg), _ = tok_convert(toks / "bon")                                       # déjà converti
+assert not ok and "déjà" in msg, msg
+# page Modèles : signalé dans l'état, bouton seulement pour ce modèle
+for f in TK.OUTPUTS:
+    (toks / "bon" / f).unlink()
+assert be.import_local(toks / "bon", "tok/sans", "text_generation")[0]
+inst = w.models.installed; inst.refresh()
+row = next(r for r in range(inst.table.rowCount()) if inst.table.item(r, 0).text() == "tok/sans")
+assert "tokeniseur à convertir" in inst.table.item(row, 4).text()
+inst.table.selectRow(row); app.processEvents()
+assert not inst.tokenizer_btn.isHidden()           # page Modèles pas affichée : isHidden
+other = next(r for r in range(inst.table.rowCount()) if r != row)
+inst.table.selectRow(other); app.processEvents()
+assert inst.tokenizer_btn.isHidden()
+dlg = TokenizerDialog(be, "tok/sans", be.settings.repo / "tok/sans"); dlg.conv.script = FAKE_TOK
+dlg.start(); wait(lambda: not dlg.conv.running() and "installé" in dlg.log.toPlainText(), ms=30000, what="dialogue")
+assert (be.settings.repo / "tok/sans" / "openvino_tokenizer.xml").is_file()
+assert (toks / "bon" / "openvino_model.xml").read_text() == "<net/>"           # source intacte (liens)
+inst.refresh(); assert "tokeniseur" not in inst.table.item(row, 4).text()
+assert be.delete("tok/sans")[0]
+assert "Convertir le tokeniseur" in repo_problem({"pipeline_tag": "text-generation", "siblings": [
+    {"rfilename": "config.json"}, {"rfilename": "tokenizer.json"}]})
 s["engine"], s["ovms_bin"] = "system", ""
 
 # -------------------------------------------- barre système (offscreen n'en a pas)
