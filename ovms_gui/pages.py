@@ -6,12 +6,12 @@ from pathlib import Path
 
 from PySide6.QtCore import QTimer, QUrl
 from PySide6.QtGui import QDesktopServices, QFontDatabase, QGuiApplication
-from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QFileDialog, QFormLayout, QGroupBox,
+from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog, QFormLayout, QGroupBox,
                                QHBoxLayout, QLabel, QLineEdit, QPlainTextEdit, QPushButton,
                                QScrollArea, QSpinBox, QToolButton, QVBoxLayout, QWidget)
 
-from . import config, theme
-from .backend import DEVICES, EXTERNAL, Backend
+from . import config, fit, theme
+from .backend import DEVICES, EXTERNAL, Backend, human_size
 
 
 class LogPage(QWidget):
@@ -122,6 +122,17 @@ class SettingsPage(QWidget):
         for label, value in DEVICES:
             self.device.addItem(label + (" (choix d'OVMS)" if not value else ""), value)
         self.device.setCurrentIndex(max(0, self.device.findData(s["default_device"])))
+        self.gpu_budget = QDoubleSpinBox()
+        self.gpu_budget.setRange(0, 1024)
+        self.gpu_budget.setDecimals(1)
+        self.gpu_budget.setSuffix(" Gio")
+        auto = fit.budget("GPU")
+        self.gpu_budget.setSpecialValueText(
+            f"Automatique ({human_size(auto.bytes)}, {auto.source})" if auto else "Inconnue")
+        self.gpu_budget.setValue(float(s["gpu_budget_gib"]))
+        self.gpu_budget.setToolTip("Mémoire que les modèles peuvent occuper sur le GPU, cache KV "
+                                   "compris : sert à conseiller modèles et taille de cache. Sur un "
+                                   "GPU intégré, garder de la place pour le bureau.")
         self.idle = QSpinBox()
         self.idle.setRange(0, 86400)
         self.idle.setSuffix(" s")
@@ -137,6 +148,7 @@ class SettingsPage(QWidget):
         perf = QFormLayout()
         perf.addRow("Dossier des modèles", repo_row)
         perf.addRow("Périphérique par défaut", self.device)
+        perf.addRow("Mémoire GPU pour les modèles", self.gpu_budget)
         perf.addRow("Décharger après inactivité", self.idle)
         perf.addRow("", self.idle_note)
         perf.addRow("", self.cache)
@@ -222,7 +234,7 @@ class SettingsPage(QWidget):
         lay.addWidget(scroll, 1)
         lay.addLayout(foot)
 
-        for w in (self.port, self.idle):
+        for w in (self.port, self.idle, self.gpu_budget):
             w.valueChanged.connect(self._modified)
         for w in (self.repo, self.hf_token, self.hf_endpoint, self.extra):
             w.textChanged.connect(self._modified)
@@ -267,6 +279,7 @@ class SettingsPage(QWidget):
         s["expose_network"] = self.expose.isChecked()
         s["default_device"] = self.device.currentData()
         s["idle_unload_seconds"] = self.idle.value()
+        s["gpu_budget_gib"] = self.gpu_budget.value()
         s["use_cache"] = self.cache.isChecked()
         s["metrics"] = self.metrics.isChecked()
         s["log_level"] = self.log_level.currentText()

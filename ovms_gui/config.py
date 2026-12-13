@@ -29,6 +29,7 @@ DEFAULTS: dict = {
     "rest_port": 8000,
     "expose_network": False,             # False = 127.0.0.1, True = 0.0.0.0
     "default_device": "",                # vide = choix d'OVMS
+    "gpu_budget_gib": 0,                 # mémoire GPU pour les modèles ; 0 = limite TTM (fit.py)
     "log_level": "INFO",
     "idle_unload_seconds": 300,          # 0 = jamais ; comme le keep-alive d'Ollama
     "use_cache": True,                   # --cache_dir : rechargements rapides

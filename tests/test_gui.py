@@ -176,6 +176,24 @@ ok, out = be.set_device("OpenVINO/Qwen3-test-ov", "GPU"); assert ok, out
 assert B.graph_options(g.parent)["cache_size"] == "4", g.read_text()
 ok, out = be.set_device("OpenVINO/Qwen3-test-ov", "GPU", options={"bad_option": "1"})
 assert not ok and "bad_option" in out, out
+# Conseil mémoire à la Unsloth (fit.py), avec un budget saisi ; bascule 4 Gio → 1,6 Gio.
+from ovms_gui import fit as F
+GI = F.GIB
+assert F.need(10 * GI) == int(12.5 * GI) and F.need(10 * GI, 4) == int(16.5 * GI)
+assert F.verdict(10 * GI, 16 * GI) == F.FITS and F.verdict(13 * GI, 16 * GI) == F.TIGHT
+assert F.verdict(14 * GI, 16 * GI) == F.TOO_BIG and F.cache_room_gib(9 * GI, 16 * GI) == 4
+assert F.best_quant({"Q8": 9 * GI, "Q6": 7 * GI, "Q4": 5 * GI}, 12 * GI) == "Q6"
+assert F.best_quant({"Q8": 20 * GI}, 12 * GI) == "" and F.budget("NPU") is None
+assert F.budget("CPU").source == "moitié de la RAM" and F.budget("GPU", 12).bytes == 12 * GI
+inst = w.models.installed
+be.settings["gpu_budget_gib"] = 4; inst.refresh(); inst.table.selectRow(0); app.processEvents()
+inst.device_box.setCurrentIndex(inst.device_box.findData("GPU")); inst.cache_box.setValue(0)
+assert inst.cache_hint.text() == "✓ tient · conseillé ≤ 2 Go", inst.cache_hint.text()
+inst.cache_box.setValue(3); assert inst.cache_hint.text().startswith("✗ trop gros"), inst.cache_hint.text()
+inst.device_box.setCurrentIndex(inst.device_box.findData("NPU")); assert inst.cache_hint.isHidden()
+be.settings["gpu_budget_gib"] = 1.6; inst.device_box.setCurrentIndex(inst.device_box.findData("GPU"))
+assert "aucune place" in inst.cache_hint.text() and "1,6 Go (réglage)" in inst.cache_hint.toolTip(), inst.cache_hint.toolTip()
+be.settings["gpu_budget_gib"] = 0
 ok, out = be.set_device("OpenVINO/Qwen3-test-ov", ""); assert ok, out          # Automatique
 ok, _ = be.disable("OpenVINO/Qwen3-test-ov"); assert ok and not be.local_models()[0].enabled
 assert w.chat.model_box.count() == 0
@@ -370,6 +388,19 @@ cat.gguf_file.setCurrentIndex(items.index(next(t for t in items if t.startswith(
 assert cat.gguf_selected() == "UD-Q4_K_S/Q-UD-Q4_K_S-00001-of-00002.gguf"
 assert "À télécharger : 342 o en 2 parties" in cat.warn.text() and "3 fichier(s) annexe(s)" in cat.warn.text(), cat.warn.text()
 cat.gguf_file.setEditText("autre.gguf"); assert cat.gguf_selected() == "autre.gguf"
+# Recommandation selon le matériel : la plus grosse quantification qui tient (cache 2 Go).
+be.settings["gpu_budget_gib"] = 12; cat.pull_device.setCurrentIndex(cat.pull_device.findData("GPU"))
+qs = {"siblings": [{"rfilename": f"M-{q}.gguf", "size": n * 1024**3} for q, n in
+                   (("Q8_0", 9), ("Q6_K", 7), ("Q4_K_M", 5))]}
+cat.apply_info("u/M", qs)
+assert cat.gguf_selected() == "M-Q6_K.gguf", cat.gguf_selected()
+items = [cat.gguf_file.itemText(i) for i in range(cat.gguf_file.count())]
+assert "✗ trop gros" in items[0] and items[1].endswith("✓ tient  ·  conseillé"), items
+assert "Mémoire : ✓ tient" in cat.warn.text() and "jusqu'à 2 Go" in cat.warn.text(), cat.warn.text()
+cat.pull_device.setCurrentIndex(cat.pull_device.findData("NPU"))
+assert "Mémoire" not in cat.warn.text(), cat.warn.text()                        # témoin : pas d'avis
+be.settings["gpu_budget_gib"] = 0; cat.pull_device.setCurrentIndex(0)
+cat.apply_info("u/M", qs); assert cat.gguf_selected() in ("M-Q4_K_M.gguf", "M-Q6_K.gguf", "M-Q8_0.gguf")
 big = {"siblings": [{"rfilename": "x.gguf", "size": 10**15}]}
 cat.apply_info("g/x", big); assert "plus que la mémoire" in cat.warn.text(), cat.warn.text()
 cat.fmt_ov.setChecked(True); app.processEvents(); assert not cat.gguf.isChecked()

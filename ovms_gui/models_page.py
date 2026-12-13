@@ -17,7 +17,7 @@ from PySide6.QtWidgets import (QAbstractItemView, QButtonGroup, QComboBox, QDial
                                QTableWidget, QTableWidgetItem, QTabWidget, QToolButton,
                                QVBoxLayout, QWidget)
 
-from . import gguf_convert, gguf_header, tokenizer_convert
+from . import fit, gguf_convert, gguf_header, tokenizer_convert
 from .backend import (DEVICES, PULL_CANCELLED, PULL_OK, RUNNING, TASK_LABELS, Backend,
                       find_model_dirs, graph_device, graph_options, guess_task, human_size)
 
@@ -372,6 +372,10 @@ class InstalledTab(QWidget):
         self.cache_box.setAccessibleName("Taille du cache KV du modèle sélectionné")
         self.cache_box.setToolTip("Taille fixe du cache de contexte, réservée au chargement. "
                                   "0 = dynamique : il grossit avec le contexte, sans plafond.")
+        self.cache_hint = QLabel()
+        self.cache_hint.setObjectName("meta")
+        self.cache_box.valueChanged.connect(self._fit_hint)
+        self.device_box.currentIndexChanged.connect(self._fit_hint)
         self.device_btn = QPushButton("Appliquer")
         self.device_btn.setToolTip("Réécrit le graphe du modèle (périphérique, cache KV)")
         self.device_btn.clicked.connect(self.change_device)
@@ -388,6 +392,7 @@ class InstalledTab(QWidget):
         actions.addWidget(self.reader_box)
         actions.addWidget(self.cache_label)
         actions.addWidget(self.cache_box)
+        actions.addWidget(self.cache_hint)
         actions.addWidget(self.device_btn)
         actions.addStretch(1)
         actions.addWidget(self.delete_btn)
@@ -453,9 +458,29 @@ class InstalledTab(QWidget):
                 self.cache_box.setValue(int(graph_options(m.path).get("cache_size", "0")))
             except ValueError:
                 self.cache_box.setValue(0)
+        self._fit_hint()
         self.tokenizer_btn.setVisible(bool(m and not m.gguf and tokenizer_convert.needs_tokenizer(m.path)))
         if m and m.gguf:
             self.reader_box.setCurrentIndex(max(0, self.reader_box.findData(m.gguf_reader)))
+
+    def _fit_hint(self, *_args) -> None:
+        """Tient-il, avec ce cache, sur ce périphérique ? Et quel cache conseiller ?"""
+        m = self._selected()
+        b = fit.budget(self.device_box.currentData() or "", self.backend.settings["gpu_budget_gib"])
+        if not (m and m.task == "text_generation" and m.size and b):
+            self.cache_hint.clear()
+            self.cache_hint.hide()
+            return
+        cache = self.cache_box.value()
+        room = fit.cache_room_gib(m.size, b.bytes)
+        v = fit.verdict(m.size, b.bytes, cache)
+        text = fit.LABELS[v] + (f" · conseillé ≤ {room} Go" if room else " · aucune place pour le cache")
+        self.cache_hint.setText(text)
+        self.cache_hint.setToolTip(
+            f"Estimation à la manière d'Unsloth : modèle {human_size(m.size)} × 1,15 + 1 Gio"
+            + (f" + cache {cache} Go" if cache else " (cache dynamique : non compté, sans plafond)")
+            + f" ≈ {human_size(fit.need(m.size, cache))}, pour {human_size(b.bytes)} ({b.source}).")
+        self.cache_hint.show()
 
     def _report(self, ok: bool, out: str, title: str) -> None:
         if not ok:
@@ -575,6 +600,7 @@ class CatalogTab(QWidget):
         self._header_notes: dict[tuple[str, str], str] = {}   # (dépôt, fichier) → alerte
         self.pull_device = device_combo(self.backend.settings["default_device"])
         self.pull_device.setAccessibleName("Périphérique du modèle téléchargé")
+        self.pull_device.currentIndexChanged.connect(self._size_note)
         self.pull_btn = QPushButton("Télécharger")
         self.pull_btn.clicked.connect(self.on_pull_clicked)
         self.warn = QLabel()
@@ -708,11 +734,19 @@ class CatalogTab(QWidget):
             return self._size_note()
         self.gguf_file.blockSignals(True)
         self.gguf_file.clear()
+        b = self._budget()
+        best = fit.best_quant({n: s for n, s, _p in choices}, b.bytes) if b else ""
         for name, size, parts in choices:
             self._gguf_sizes[name] = (size, parts)
-            # texte affiché : fichier + taille ; donnée : le nom exact pour --gguf_filename
-            self.gguf_file.addItem(f"{name}  —  {size_text(size, parts)}", name)
-        preferred = next((i for i, (n, _s, _p) in enumerate(choices) if "q4_k_m" in n.lower()), 0)
+            # texte affiché : fichier + taille (+ verdict) ; donnée : le nom exact pour --gguf_filename
+            note = ""
+            if b and size:
+                note = "  ·  " + fit.LABELS[fit.verdict(size, b.bytes, fit.CATALOG_CACHE_GIB)]
+                note += "  ·  conseillé" if name == best else ""
+            self.gguf_file.addItem(f"{name}  —  {size_text(size, parts)}{note}", name)
+        names = [n for n, _s, _p in choices]
+        preferred = (names.index(best) if best else
+                     next((i for i, n in enumerate(names) if "q4_k_m" in n.lower()), 0))
         if choices:
             self.gguf_file.setCurrentIndex(preferred)
         self.gguf_file.blockSignals(False)
@@ -748,6 +782,9 @@ class CatalogTab(QWidget):
         if current:
             self._size_note()
 
+    def _budget(self) -> "fit.Budget | None":
+        return fit.budget(self.pull_device.currentData() or "", self.backend.settings["gpu_budget_gib"])
+
     def gguf_selected(self) -> str:
         """Le fichier choisi dans la liste, ou celui tapé à la main."""
         i = self.gguf_file.currentIndex()
@@ -780,6 +817,16 @@ class CatalogTab(QWidget):
                 text = (f"⚠ {text} : plus que la mémoire de cette machine ({human_size(total)}), "
                         "le modèle ne pourra pas être chargé.")
             lines.append(text)
+            b = self._budget()
+            if b:
+                cache = fit.CATALOG_CACHE_GIB
+                v = fit.verdict(size, b.bytes, cache)
+                room = fit.cache_room_gib(size, b.bytes)
+                lines.append(
+                    f"{'⚠ ' if v != fit.FITS else ''}Mémoire : {fit.LABELS[v]} — "
+                    f"≈ {human_size(fit.need(size, cache))} avec un cache de {cache} Go, "
+                    f"pour {human_size(b.bytes)} ({b.source})"
+                    + (f" ; cache possible jusqu'à {room} Go." if room else "."))
         if self.gguf.isChecked():
             note = self._header_notes.get((self._problem[0], self.gguf_selected()), "")
             if note:
