@@ -169,6 +169,13 @@ g.write_text('node { calculator: "HttpLLMCalculator"\n node_options: { [x.y]: {\
 ok, out = be.set_device("OpenVINO/Qwen3-test-ov", "CPU"); assert ok, out
 assert be.local_models()[0].device == "CPU", g.read_text()
 assert B.graph_options(g.parent) == {"tool_parser": "hermes3"}, g.read_text()
+# Cache KV fixe : imposé, puis gardé par un simple changement de périphérique.
+ok, out = be.set_device("OpenVINO/Qwen3-test-ov", "CPU", options={"cache_size": "4"}); assert ok, out
+assert B.graph_options(g.parent) == {"tool_parser": "hermes3", "cache_size": "4"}, g.read_text()
+ok, out = be.set_device("OpenVINO/Qwen3-test-ov", "GPU"); assert ok, out
+assert B.graph_options(g.parent)["cache_size"] == "4", g.read_text()
+ok, out = be.set_device("OpenVINO/Qwen3-test-ov", "GPU", options={"bad_option": "1"})
+assert not ok and "bad_option" in out, out
 ok, out = be.set_device("OpenVINO/Qwen3-test-ov", ""); assert ok, out          # Automatique
 ok, _ = be.disable("OpenVINO/Qwen3-test-ov"); assert ok and not be.local_models()[0].enabled
 assert w.chat.model_box.count() == 0

@@ -13,13 +13,13 @@ from PySide6.QtNetwork import QNetworkReply, QNetworkRequest
 from PySide6.QtWidgets import (QAbstractItemView, QButtonGroup, QComboBox, QDialog,
                                QDialogButtonBox, QFileDialog, QHBoxLayout, QHeaderView, QLabel,
                                QLineEdit, QListWidget, QListWidgetItem, QMessageBox,
-                               QPlainTextEdit, QProgressBar, QPushButton, QRadioButton,
+                               QPlainTextEdit, QProgressBar, QPushButton, QRadioButton, QSpinBox,
                                QTableWidget, QTableWidgetItem, QTabWidget, QToolButton,
                                QVBoxLayout, QWidget)
 
 from . import gguf_convert, gguf_header, tokenizer_convert
 from .backend import (DEVICES, PULL_CANCELLED, PULL_OK, RUNNING, TASK_LABELS, Backend,
-                      find_model_dirs, graph_device, guess_task, human_size)
+                      find_model_dirs, graph_device, graph_options, guess_task, human_size)
 
 class ConvertDialog(QDialog):
     """Conversion durable d'un GGUF en modèle OpenVINO (voir gguf_convert.py)."""
@@ -361,8 +361,19 @@ class InstalledTab(QWidget):
         self.reader_box.setToolTip("LEGACY ne connaît que llama, qwen2 et qwen3 ; FRONTEND (préversion) "
                                    "couvre bien plus d'architectures, selon la version du moteur.")
         self.reader_box.hide()
+        # Cache KV des modèles de texte : 0 = dynamique (défaut d OVMS). Un cache dynamique
+        # grossit pendant une longue génération et, sur un GPU intégré, prend la mémoire du
+        # bureau (utu, 2026-12-13 : 6,6 Go de cache en plus d un modèle de 9,5 Go → bureau figé).
+        self.cache_label = QLabel("Cache KV")
+        self.cache_box = QSpinBox()
+        self.cache_box.setRange(0, 256)
+        self.cache_box.setSuffix(" Go")
+        self.cache_box.setSpecialValueText("Dynamique")
+        self.cache_box.setAccessibleName("Taille du cache KV du modèle sélectionné")
+        self.cache_box.setToolTip("Taille fixe du cache de contexte, réservée au chargement. "
+                                  "0 = dynamique : il grossit avec le contexte, sans plafond.")
         self.device_btn = QPushButton("Appliquer")
-        self.device_btn.setToolTip("Réécrit le graphe du modèle pour ce périphérique")
+        self.device_btn.setToolTip("Réécrit le graphe du modèle (périphérique, cache KV)")
         self.device_btn.clicked.connect(self.change_device)
         self.delete_btn = QPushButton("Retirer…")
         self.delete_btn.clicked.connect(self.delete_selected)
@@ -375,6 +386,8 @@ class InstalledTab(QWidget):
         actions.addWidget(QLabel("Périphérique"))
         actions.addWidget(self.device_box)
         actions.addWidget(self.reader_box)
+        actions.addWidget(self.cache_label)
+        actions.addWidget(self.cache_box)
         actions.addWidget(self.device_btn)
         actions.addStretch(1)
         actions.addWidget(self.delete_btn)
@@ -432,6 +445,14 @@ class InstalledTab(QWidget):
         if m:
             self.device_box.setCurrentIndex(max(0, self.device_box.findData(m.device.split(".")[0])))
         self.reader_box.setVisible(bool(m and m.gguf))
+        text = bool(m and m.task == "text_generation")
+        self.cache_label.setVisible(text)
+        self.cache_box.setVisible(text)
+        if text:
+            try:
+                self.cache_box.setValue(int(graph_options(m.path).get("cache_size", "0")))
+            except ValueError:
+                self.cache_box.setValue(0)
         self.tokenizer_btn.setVisible(bool(m and not m.gguf and tokenizer_convert.needs_tokenizer(m.path)))
         if m and m.gguf:
             self.reader_box.setCurrentIndex(max(0, self.reader_box.findData(m.gguf_reader)))
@@ -450,7 +471,10 @@ class InstalledTab(QWidget):
         m = self._selected()
         if m:
             reader = self.reader_box.currentData() if m.gguf else None
-            ok, out = self.backend.set_device(m.name, self.device_box.currentData(), reader)
+            options = None
+            if m.task == "text_generation":
+                options = {"cache_size": str(self.cache_box.value())}
+            ok, out = self.backend.set_device(m.name, self.device_box.currentData(), reader, options)
             self._report(ok, out, "Changement de périphérique")
 
     def delete_selected(self) -> None:

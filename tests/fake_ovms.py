@@ -8,7 +8,7 @@ a = sys.argv[1:]
 def opt(name, default=None):
     return a[a.index(name) + 1] if name in a else default
 
-HELP = "--rest_port --config_path --idle_unload_timeout_seconds --configure --pull --add_to_config --task --target_device --tool_parser --plugin_config --metrics_enable --metrics_list"
+HELP = "--rest_port --config_path --idle_unload_timeout_seconds --configure --pull --add_to_config --task --target_device --tool_parser --cache_size --plugin_config --metrics_enable --metrics_list"
 if "--help" in a: print(HELP); sys.exit(0)
 if "--version" in a: print("OpenVINO Model Server FAKE 2026.5"); sys.exit(0)
 
@@ -37,6 +37,7 @@ if "--configure" in a:
     # Comme OVMS 2026.5 : sans --task, --target_device est ignoré (plus de ligne device).
     dev = opt("--target_device", "") if "--task" in a else ""
     extra = '\n tool_parser: "%s",' % opt("--tool_parser") if opt("--tool_parser") else ""
+    extra += "\n cache_size: %s," % opt("--cache_size") if opt("--cache_size") else ""
     # Comme OVMS 2026.5 : models_path "." sauf --gguf_filename ; plugin_config tel quel.
     extra += '\n models_path: "./%s",' % opt("--gguf_filename") if opt("--gguf_filename") else '\n models_path: ".",'
     extra += "\n plugin_config: '%s'," % opt("--plugin_config") if opt("--plugin_config") else ""

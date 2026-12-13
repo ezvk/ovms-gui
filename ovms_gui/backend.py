@@ -759,7 +759,8 @@ class Backend(QObject):
             return False, out or "ovms --configure a échoué."
         return self.enable(name)
 
-    def set_device(self, name: str, device: str, gguf_reader: str | None = None) -> tuple[bool, str]:
+    def set_device(self, name: str, device: str, gguf_reader: str | None = None,
+                   options: dict[str, str] | None = None) -> tuple[bool, str]:
         """Change le périphérique d'un modèle (réécrit graph.pbtxt via --configure).
 
         GGUF servi directement (models_path = fichier .gguf) : --gguf_filename est repassé,
@@ -773,6 +774,8 @@ class Backend(QObject):
         repassés en options, sauf plugin_config, propre à un périphérique, gardé seulement
         si le périphérique ne change pas. Périphérique vide = « Automatique » : pas de
         --target_device (« auto-detected based on available devices », ovms --help).
+        options remplace des réglages du graphe, ex. {"cache_size": "4"} : cache KV fixe
+        de 4 Go (« default is 0 which mean dynamic allocation », ovms --help).
         """
         if not self.supports("--configure"):
             return False, ("Ce moteur ne propose pas --configure : "
@@ -781,7 +784,11 @@ class Backend(QObject):
         args = ["--configure", "--model_path", str(path), "--task", guess_task(path)]
         if device:
             args += ["--target_device", device]
-        for key, value in graph_options(path).items():
+        wanted = {**graph_options(path), **(options or {})}
+        for key in options or {}:
+            if not self.supports("--" + key):
+                return False, f"Ce moteur ne propose pas --{key}."
+        for key, value in wanted.items():
             if self.supports("--" + key):
                 args += ["--" + key, value]
         note = ""
