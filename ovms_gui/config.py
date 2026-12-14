@@ -38,6 +38,9 @@ DEFAULTS: dict = {
     "hf_endpoint": "",
     "extra_args": "",
     "system_prompt": "",
+    "temperature": 0.7,                # température d'échantillonnage, si temperature_set
+    "temperature_set": False,          # False = défaut du serveur (rien n'est envoyé)
+    "max_tokens": 0,                   # jetons max par réponse ; 0 = défaut du serveur
     "theme": "system",                   # system (comme le bureau) / light / dark
     "metrics": True,                     # /metrics d'OVMS, lu par le moniteur
 }

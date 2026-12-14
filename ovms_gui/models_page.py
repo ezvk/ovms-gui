@@ -812,7 +812,7 @@ class CatalogTab(QWidget):
             size, parts = self._repo_size, 1
         if size:
             text = "À télécharger : " + size_text(size, parts)
-            total = mem_total()
+            total = fit.ram_total()
             if total and size > total * 0.9:
                 text = (f"⚠ {text} : plus que la mémoire de cette machine ({human_size(total)}), "
                         "le modèle ne pourra pas être chargé.")
@@ -938,17 +938,6 @@ _SPLIT = re.compile(r"-(\d{5})-of-(\d{5})\.gguf$")
 
 def size_text(size: int, parts: int = 1) -> str:
     return human_size(size) + (f" en {parts} parties" if parts > 1 else "")
-
-
-def mem_total() -> int:
-    """Mémoire vive de la machine, en octets (0 si inconnue)."""
-    try:
-        for line in Path("/proc/meminfo").read_text().splitlines():
-            if line.startswith("MemTotal:"):
-                return int(line.split()[1]) * 1024
-    except (OSError, ValueError, IndexError):
-        pass
-    return 0
 
 
 def gguf_auxiliary(name: str) -> bool:

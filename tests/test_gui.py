@@ -46,6 +46,10 @@ except ValueError: pass
 assert E.parse_devices("[..][modelmanager.cpp:238] Available devices for Open VINO: CPU, GPU, NPU") == {"CPU", "GPU", "NPU"}
 assert E.parse_devices("Available devices: CPU GPU.0") == {"CPU", "GPU"}
 assert E.parse_devices("Started REST server") is None
+# comparaison de millésimes : numérique, pas lexical (le piège « 9 » > « 10 »)
+assert E.major("2027.0.0") == 2027 and E.major("2026.5.1") == 2026
+assert E.major("v2026.5") == 0 and E.major("") == 0 and E.major("n/a") == 0
+assert E.major("10.0") > E.major("9.9")
 tree = {"name": "production", "children": [{"name": "repositories", "children": [{"name": "openvino_model_server", "children": [
     {"name": "packages", "children": [{"name": "weekly", "children": [
         {"name": "2027.0.0.497e7953c", "last modified": "2026-12-04 14:13", "children": [{"name": "ovms_ubuntu26.tar.gz"}, {"name": "ovms_ubuntu26.tar.gz.sha256"}]},
@@ -185,6 +189,15 @@ assert F.verdict(14 * GI, 16 * GI) == F.TOO_BIG and F.cache_room_gib(9 * GI, 16 
 assert F.best_quant({"Q8": 9 * GI, "Q6": 7 * GI, "Q4": 5 * GI}, 12 * GI) == "Q6"
 assert F.best_quant({"Q8": 20 * GI}, 12 * GI) == "" and F.budget("NPU") is None
 assert F.budget("CPU").source == "moitié de la RAM" and F.budget("GPU", 12).bytes == 12 * GI
+# /proc/meminfo : une seule lecture (sampler.meminfo), réutilisée par fit et gguf_convert
+from ovms_gui import sampler as _S, gguf_convert as _G
+_real_meminfo = _S.meminfo
+_S.meminfo = lambda root=None: {"MemTotal": 32 * 1024**3, "MemAvailable": 8 * 1024**3, "SwapFree": 2 * 1024**3}
+assert F.ram_total() == 32 * 1024**3 and _G.mem_available() == 10 * 1024**3   # MemAvailable + swap
+_S.meminfo = lambda root=None: {}
+assert F.ram_total() == 0 and _G.mem_available() == 0                          # 0 si inconnue
+_S.meminfo = _real_meminfo
+assert F.ram_total() == _real_meminfo().get("MemTotal", 0)                     # cohérent sur la machine
 inst = w.models.installed
 be.settings["gpu_budget_gib"] = 4; inst.refresh(); inst.table.selectRow(0); app.processEvents()
 inst.device_box.setCurrentIndex(inst.device_box.findData("GPU")); inst.cache_box.setValue(0)
@@ -253,6 +266,28 @@ w.chat.input.setPlainText("x"); w.chat.on_send_clicked(); bubble = w.chat.bubble
 wait(lambda: w.chat.reply is None and w.chat.bubble is None, what="chat error")
 assert len(w.chat.messages) == 2, w.chat.messages
 assert "Mediapipe graph definition" in bubble.meta.text() and "{" not in bubble.meta.text()
+
+# réglages de génération : température et jetons max, envoyés seulement si demandés
+w.chat._model = "demo"
+body = w.chat._build_body([{"role": "user", "content": "x"}])
+assert "temperature" not in body and "max_tokens" not in body, "par défaut, rien n'est imposé au serveur"
+be.settings["temperature_set"] = True; be.settings["temperature"] = 0.3; be.settings["max_tokens"] = 256
+body = w.chat._build_body([{"role": "user", "content": "x"}])
+assert body["temperature"] == 0.3 and body["max_tokens"] == 256
+be.settings["system_prompt"] = "Tu es utile."
+assert w.chat._build_body([{"role": "user", "content": "x"}])["messages"][0] == {"role": "system", "content": "Tu es utile."}
+be.settings["system_prompt"] = ""; be.settings["temperature_set"] = False; be.settings["max_tokens"] = 0
+# le panneau se déplie et persiste les réglages
+assert w.chat.gen_panel.isHidden()
+w.chat.gen_btn.setChecked(True); app.processEvents()
+assert not w.chat.gen_panel.isHidden()
+w.chat.temp_chk.setChecked(True); w.chat.temp_spin.setValue(0.42); w.chat.max_spin.setValue(128); app.processEvents()
+assert be.settings["temperature_set"] and abs(be.settings["temperature"] - 0.42) < 1e-9
+assert be.settings["max_tokens"] == 128 and w.chat.temp_spin.isEnabled()
+w.chat.temp_chk.setChecked(False); app.processEvents()
+assert not w.chat.temp_spin.isEnabled() and not be.settings["temperature_set"]
+w.chat.max_spin.setValue(0); w.chat.gen_btn.setChecked(False); app.processEvents()
+assert be.settings["max_tokens"] == 0 and w.chat.gen_panel.isHidden()
 
 # ------------------------------------------- réglages : redémarrage sur demande seulement
 sp = w.settings_page

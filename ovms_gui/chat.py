@@ -8,8 +8,8 @@ import time
 from PySide6.QtCore import QEvent, Qt, QTimer
 from PySide6.QtGui import QKeySequence, QShortcut
 from PySide6.QtNetwork import QNetworkReply, QNetworkRequest
-from PySide6.QtWidgets import (QApplication, QComboBox, QMenu, QToolButton, QFrame, QHBoxLayout, QLabel, QPushButton, QScrollArea,
-                               QSizePolicy, QTextEdit, QVBoxLayout, QWidget)
+from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDoubleSpinBox, QMenu, QToolButton, QFrame, QHBoxLayout,
+                               QLabel, QPushButton, QScrollArea, QSizePolicy, QSpinBox, QTextEdit, QVBoxLayout, QWidget)
 
 from .backend import ERROR, EXTERNAL, RUNNING, STARTING, STOPPED, Backend
 
@@ -115,7 +115,42 @@ class ChatPage(QWidget):
         self.new_btn.clicked.connect(self.clear)
         top.addWidget(QLabel("Modèle :"))
         top.addWidget(self.model_box, 1)
+        self.gen_btn = QToolButton(text="⚙ Génération")
+        self.gen_btn.setCheckable(True)
+        self.gen_btn.setToolTip("Température et nombre maximal de jetons par réponse")
+        self.gen_btn.toggled.connect(self._toggle_gen)
+        top.addWidget(self.gen_btn)
         top.addWidget(self.new_btn)
+
+        s = backend.settings
+        self.gen_panel = QWidget()
+        gp = QHBoxLayout(self.gen_panel)
+        gp.setContentsMargins(0, 0, 0, 0)
+        self.temp_chk = QCheckBox("Température")
+        self.temp_chk.setToolTip("Coché : la température ci-dessous est envoyée au serveur.\n"
+                                 "Décoché : le serveur garde son défaut.")
+        self.temp_spin = QDoubleSpinBox()
+        self.temp_spin.setRange(0.0, 2.0)
+        self.temp_spin.setSingleStep(0.05)
+        self.temp_spin.setDecimals(2)
+        self.temp_spin.setValue(float(s["temperature"]))
+        self.temp_chk.setChecked(bool(s["temperature_set"]))
+        self.temp_spin.setEnabled(self.temp_chk.isChecked())
+        self.max_spin = QSpinBox()
+        self.max_spin.setRange(0, 131072)
+        self.max_spin.setSpecialValueText("défaut serveur")
+        self.max_spin.setToolTip("Nombre maximal de jetons par réponse ; 0 = défaut du serveur.")
+        self.max_spin.setValue(int(s["max_tokens"]))
+        gp.addWidget(self.temp_chk)
+        gp.addWidget(self.temp_spin)
+        gp.addSpacing(18)
+        gp.addWidget(QLabel("Jetons max :"))
+        gp.addWidget(self.max_spin)
+        gp.addStretch(1)
+        self.gen_panel.hide()
+        self.temp_chk.toggled.connect(self._on_gen_changed)
+        self.temp_spin.valueChanged.connect(self._on_gen_changed)
+        self.max_spin.valueChanged.connect(self._on_gen_changed)
 
         self.area = QScrollArea()
         self.area.setWidgetResizable(True)
@@ -154,6 +189,7 @@ class ChatPage(QWidget):
 
         lay = QVBoxLayout(self)
         lay.addLayout(top)
+        lay.addWidget(self.gen_panel)
         lay.addWidget(self.area, 1)
         lay.addLayout(bottom)
 
@@ -177,6 +213,18 @@ class ChatPage(QWidget):
         self.hint.setText("Posez une question pour commencer." if names else
                           "Aucun modèle de texte activé.\nTéléchargez-en un dans la page « Modèles ».")
         self.hint.setVisible(not self.messages)
+
+    # ------------------------------------------------------------- génération
+    def _toggle_gen(self, on: bool) -> None:
+        self.gen_panel.setVisible(on)
+
+    def _on_gen_changed(self, *_args) -> None:
+        self.temp_spin.setEnabled(self.temp_chk.isChecked())
+        s = self.backend.settings
+        s["temperature"] = round(self.temp_spin.value(), 2)
+        s["temperature_set"] = self.temp_chk.isChecked()
+        s["max_tokens"] = self.max_spin.value()
+        s.save()
 
     # -------------------------------------------------------------------- saisie
     def eventFilter(self, obj, event) -> bool:
@@ -245,13 +293,24 @@ class ChatPage(QWidget):
                          else "Le serveur n'a pas pu démarrer (voir la page « Journal »).")
 
     # ------------------------------------------------------------------ requête
-    def _post(self) -> None:
-        messages = list(self.messages)
-        system = self.backend.settings["system_prompt"].strip()
+    def _build_body(self, messages: list[dict]) -> dict:
+        """Corps de la requête : consigne système, puis température et jetons max seulement
+        s'ils sont demandés (sinon le serveur garde ses défauts)."""
+        s = self.backend.settings
+        msgs = list(messages)
+        system = s["system_prompt"].strip()
         if system:
-            messages.insert(0, {"role": "system", "content": system})
-        body = {"model": self._model, "messages": messages, "stream": True,
+            msgs.insert(0, {"role": "system", "content": system})
+        body = {"model": self._model, "messages": msgs, "stream": True,
                 "stream_options": {"include_usage": True}}
+        if s["temperature_set"]:
+            body["temperature"] = float(s["temperature"])
+        if int(s["max_tokens"]) > 0:
+            body["max_tokens"] = int(s["max_tokens"])
+        return body
+
+    def _post(self) -> None:
+        body = self._build_body(self.messages)
         req = self.backend.request("/v3/chat/completions")
         req.setHeader(QNetworkRequest.ContentTypeHeader, "application/json")
         self._buf, self._text, self._reasoning, self._usage = b"", "", "", None

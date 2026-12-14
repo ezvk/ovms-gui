@@ -163,6 +163,15 @@ def engine_id(sha256: str) -> str:
     return sha256[:12]
 
 
+def major(version: str) -> int:
+    """Premier composant numérique d'une version (0 si illisible) : compare les millésimes
+    sans piège de comparaison de chaînes (« 2027 » > « 2026 » marche, mais pas « 9 » > « 10 »)."""
+    try:
+        return int(version.strip().split(".")[0])
+    except (ValueError, IndexError):
+        return 0
+
+
 def builder_available() -> bool:
     return BUILDER.is_file() and shutil.which("nix-build") is not None
 

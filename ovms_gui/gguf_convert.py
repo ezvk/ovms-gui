@@ -21,6 +21,7 @@ from pathlib import Path
 
 from PySide6.QtCore import QObject, QProcess, QProcessEnvironment, Signal
 
+from . import sampler
 from .backend import Backend, attach_lines, human_size
 from .config import DATA_DIR
 
@@ -85,12 +86,10 @@ def missing_python_deps() -> list[str]:
 
 def mem_available() -> int:
     """Mémoire disponible (MemAvailable + swap libre), en octets ; 0 si inconnue."""
-    try:
-        info = dict(line.split(":", 1) for line in Path("/proc/meminfo").read_text().splitlines())
-        kb = int(info["MemAvailable"].split()[0]) + int(info.get("SwapFree", "0 kB").split()[0])
-        return kb * 1024
-    except (OSError, KeyError, ValueError):
+    m = sampler.meminfo()
+    if "MemAvailable" not in m:
         return 0
+    return m["MemAvailable"] + m.get("SwapFree", 0)
 
 
 def memory_warning(gguf: Path) -> str:

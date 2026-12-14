@@ -277,7 +277,7 @@ class EnginePage(QWidget):
             label = b.name
             if (b.channel, b.name) in installed:
                 label += "  (installé)"
-            elif b.version and current and b.version.split(".")[0] > current.split()[-1].split(".")[0]:
+            elif b.version and current and engines.major(b.version) > engines.major(current.split()[-1]):
                 label += "  ⚠ nouvelle version majeure"
             self.avail.setItem(row, 0, _item(label))
             self.avail.setItem(row, 1, _item("Release" if b.channel == "release" else "Weekly"))

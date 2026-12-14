@@ -131,6 +131,9 @@ class EngineInstaller(QObject):
         self.required: set[str] = set()
         self._reply: QNetworkReply | None = None
         self._cancelled = False
+        self._ver: QProcess | None = None
+        self._ver_timer = QTimer(self, singleShot=True, interval=15000)
+        self._ver_timer.timeout.connect(lambda: self._ver and self._ver.kill())
         self.log.connect(lambda line: backend.write_log("moteur", line))
 
     def running(self) -> bool:
@@ -156,6 +159,8 @@ class EngineInstaller(QObject):
             self.proc.terminate()
         if self.probe is not None:
             self.probe.cancel()
+        if self._ver is not None:
+            self._ver.kill()
 
     def _finish(self, ok: bool, message: str) -> None:
         if not ok and self.sha and not engines.get(engines.engine_id(self.sha)):
@@ -228,16 +233,28 @@ class EngineInstaller(QObject):
             missing = ", ".join(sorted(self.required - seen)) or "?"
             return self._finish(False, f"Refusé : {missing} manquant(s) pour ce moteur.\n{tail}")
         self.step.emit(4, self.STEPS[3])
+        self._seen = sorted(seen)
         binary = engines.ENGINES_DIR / engines.engine_id(self.sha) / "bin" / "ovms"
-        version = ""
-        p = QProcess()
-        p.start(str(binary), ["--version"])
-        if p.waitForFinished(15000):
-            version = bytes(p.readAllStandardOutput()).decode("utf-8", "replace").strip().splitlines()[:1]
-            version = version[0] if version else ""
+        # --version en asynchrone : waitForFinished figeait la fenêtre (et la barre) jusqu'à 15 s.
+        self._ver = QProcess(self)
+        self._ver.finished.connect(self._on_version)
+        self._ver.errorOccurred.connect(lambda e: e == QProcess.FailedToStart and self._on_version())
+        self._ver.start(str(binary), ["--version"])
+        self._ver_timer.start()
+
+    def _on_version(self, *_args) -> None:
+        p, self._ver = self._ver, None
+        if p is None:
+            return
+        self._ver_timer.stop()
+        lines = bytes(p.readAllStandardOutput()).decode("utf-8", "replace").strip().splitlines()
+        version = lines[0] if lines else ""
+        p.deleteLater()
+        if self._cancelled:
+            return self._finish(False, "Installation annulée.")
         e = engines.Engine(id=engines.engine_id(self.sha), channel=self.build.channel,
                            build=self.build.name, url=self.build.url, sha256=self.sha,
-                           version=version, devices=sorted(seen))
+                           version=version, devices=self._seen)
         engines.register(e)
         label = e.label
         self.sha = ""

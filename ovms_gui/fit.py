@@ -21,6 +21,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from pathlib import Path
 
+from . import sampler
+
 GIB = 1024 ** 3
 OVERHEAD = 1.15            # Unsloth : poids × 1,15
 FIXED_GIB = 1.0            # Unsloth : + 1 Gio
@@ -43,13 +45,7 @@ def ttm_limit() -> int:
 
 def ram_total() -> int:
     """Mémoire vive de la machine, en octets (0 si inconnue)."""
-    try:
-        for line in Path("/proc/meminfo").read_text().splitlines():
-            if line.startswith("MemTotal:"):
-                return int(line.split()[1]) * 1024
-    except (OSError, ValueError, IndexError):
-        pass
-    return 0
+    return sampler.meminfo().get("MemTotal", 0)
 
 
 @dataclass
